@@ -88,6 +88,7 @@ pub mod dispatch_identity;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
+pub mod error_disposition;
 pub mod expectation;
 pub mod fast_path;
 pub mod ffmpeg_install;

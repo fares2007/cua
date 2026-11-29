@@ -35,6 +35,45 @@ pub fn refusal_envelope_schema() -> Value {
             {"required": ["status"]},
             {"required": ["code"]},
         ],
+        "properties": {
+            "disposition": {
+                "type": "object",
+                "required": ["delivery", "retry"],
+                "additionalProperties": false,
+                "properties": {
+                    "delivery": {
+                        "type": "string",
+                        "enum": [
+                            "not_delivered",
+                            "delivery_uncertain",
+                            "delivered_unverified",
+                            "delivered_verified",
+                            "unknown",
+                        ],
+                    },
+                    "retry": {"type": "string", "enum": ["safe", "unsafe", "unknown"]},
+                },
+            },
+            "recovery": {
+                "type": "object",
+                "required": ["strategy", "retryable", "requires_fresh_snapshot"],
+                "additionalProperties": true,
+                "properties": {
+                    "strategy": {
+                        "type": "string",
+                        "enum": [
+                            "refresh_snapshot_then_retry_original",
+                            "inspect_state_then_retry_original",
+                            "retry_original",
+                            "request_explicit_policy_then_retry_original",
+                        ],
+                    },
+                    "retryable": {"type": "boolean"},
+                    "requires_fresh_snapshot": {"type": "boolean"},
+                    "retry_after_ms": {"type": "integer", "minimum": 0},
+                },
+            },
+        },
     })
 }
 

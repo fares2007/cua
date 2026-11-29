@@ -106,11 +106,24 @@ fn conforming_tool_result_inner(tool: &str, result: Value, has_schema: bool) -> 
     };
 
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let message = result
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|content| {
+                content.iter().find_map(|part| {
+                    (part.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| part.get("text").and_then(Value::as_str))
+                        .flatten()
+                })
+            })
+            .unwrap_or("")
+            .to_owned();
         let structured = result.remove("structuredContent").unwrap_or(Value::Null);
-        result.insert(
-            "structuredContent".to_owned(),
-            conforming_error_envelope(structured),
-        );
+        let mut structured = conforming_error_envelope(structured);
+        if let Value::Object(object) = &mut structured {
+            crate::error_disposition::ensure_error_disposition(tool, object, &message);
+        }
+        result.insert("structuredContent".to_owned(), structured);
         return Value::Object(result);
     }
 
@@ -175,7 +188,11 @@ pub fn internal_error_result(message: impl Into<String>) -> Value {
     json!({
         "content": [{"type": "text", "text": message}],
         "isError": true,
-        "structuredContent": {"code": TOOL_OUTPUT_INVALID_CODE, "execution_state": "unknown"},
+        "structuredContent": {
+            "code": TOOL_OUTPUT_INVALID_CODE,
+            "execution_state": "unknown",
+            "disposition": {"delivery": "delivery_uncertain", "retry": "unsafe"},
+        },
     })
 }
 
@@ -261,6 +278,57 @@ mod tests {
         assert_eq!(
             result["structuredContent"]["code"],
             TOOL_INVOCATION_FAILED_CODE
+        );
+    }
+
+    #[test]
+    fn stale_token_errors_gain_machine_readable_safe_retry_disposition() {
+        let result = conforming_tool_result(
+            ACTION_TOOL,
+            tool_error_result(
+                "element_token is stale; call get_window_state again to refresh",
+                json!({"status": "refused", "refusal": {"code": "stale_element_token", "message": "stale"}}),
+            ),
+        );
+
+        assert_conforms(ACTION_TOOL, &result);
+        assert_eq!(
+            result["structuredContent"]["disposition"],
+            json!({"delivery": "not_delivered", "retry": "safe"})
+        );
+        assert_eq!(
+            result["structuredContent"]["recovery"]["strategy"],
+            "refresh_snapshot_then_retry_original"
+        );
+    }
+
+    #[test]
+    fn delivery_ambiguous_action_errors_are_marked_unsafe_to_retry() {
+        let result = conforming_tool_result(
+            ACTION_TOOL,
+            tool_error_result(
+                "daemon transport closed",
+                json!({"code": "delivery_failed"}),
+            ),
+        );
+
+        assert_conforms(ACTION_TOOL, &result);
+        assert_eq!(
+            result["structuredContent"]["disposition"],
+            json!({"delivery": "delivery_uncertain", "retry": "unsafe"})
+        );
+    }
+
+    #[test]
+    fn read_only_tool_errors_do_not_use_action_delivery_uncertainty() {
+        let result = conforming_tool_result(
+            "list_windows",
+            json!({"content": [{"type": "text", "text": "transport closed"}], "isError": true}),
+        );
+
+        assert_eq!(
+            result["structuredContent"]["disposition"],
+            json!({"delivery": "not_delivered", "retry": "safe"})
         );
     }
 
