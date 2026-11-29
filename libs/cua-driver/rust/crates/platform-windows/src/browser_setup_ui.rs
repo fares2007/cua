@@ -351,13 +351,15 @@ fn confirm_setup_navigation(
         }
 
         *injected_global_input = true;
-        crate::input::keyboard::send_key_synthesized(hwnd, "enter", &[]).map_err(|error| {
-            *input_may_be_unread = self::input_may_be_unread(&error);
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("could not confirm the bounded setup navigation: {error}"),
-            )
-        })
+        crate::input::keyboard::send_key_synthesized(hwnd, "enter", &[])
+            .map(|_| ())
+            .map_err(|error| {
+                *input_may_be_unread = self::input_may_be_unread(&error);
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!("could not confirm the bounded setup navigation: {error}"),
+                )
+            })
     })();
 
     // An unread Enter must not follow the user back to their window.

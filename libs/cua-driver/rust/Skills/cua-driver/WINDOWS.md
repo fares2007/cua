@@ -27,13 +27,14 @@ wrapper with extra steps.
 Every Windows input tool (`click`, `double_click`, `right_click`,
 `drag`, `scroll`, `press_key`, `hotkey`, `type_text`) accepts an
 optional `delivery_mode` field: this mirrors the macOS `delivery_mode`
-surface (same name, same two values). The default is `"background"`:
-strict no-foreground:
+surface (same name, same two values). Omitting it means preferred background;
+passing `"background"` explicitly is strict no-foreground:
 
-| `delivery_mode`          | Behavior on Windows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"background"` (DEFAULT) | Never fronts and **never raises/restacks** the target: macOS-aligned (mirrors CGEvent-to-pid). **Pixel clicks**: a UIA hit-test at the point first (accessibility-channel Invoke, works on UWP / WinUI3 / Win11 packaged apps, no flash); if that misses, coordinate-injected pen/touch, **but only when the target is the _visible_ window at that point**; PostMessage for plain Win32. It returns a structured `background_unavailable` error (rather than raising or fronting) when the target is **occluded** at the point, or the event kind is known-dropped (Chromium DOM mouse + key-combos, GTK buttons, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`). **No foreground swap and no z-order raise, ever.** |
-| `"foreground"`           | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium DOM content, GTK buttons, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. The activation and restoration are scoped to that action.                                                                                                                                                                                                                       |
+| `delivery_mode` | Behavior on Windows |
+| --------------- | ------------------- |
+| omitted         | **Preferred background.** Try the non-interfering route first: UIA / accessibility-channel activation where available, coordinate-injected input only when the target is the visible window at that point, or PostMessage for plain Win32. It never fronts merely because delivery would be easier that way. Keyboard tools may escalate only when the same call explicitly passes `allow_foreground_fallback:true`. |
+| `"background"`  | **Strict background.** Never fronts and **never raises/restacks** the target: macOS-aligned (mirrors CGEvent-to-pid). It returns a structured `background_unavailable` error (rather than raising or fronting) when the target is **occluded** at the point, or the event kind is known-dropped (Chromium DOM mouse + key-combos, GTK buttons, VCL/LibreOffice accelerators, terminal / WPF text with no `element_token`). **No foreground swap, no z-order raise, and no foreground fallback, ever.** |
+| `"foreground"`  | SendInput with brief `SetForegroundWindow(target)` → restore. The explicit, agent-chosen rung where fronting IS allowed: required to reach occluded targets, Chromium DOM content, GTK buttons, VCL accelerators, WPF drag, terminals, and canvas / custom-drawn surfaces with no UIA peer. Implemented for **every** input tool: `type_text` (SendInput Unicode via `send_text_synthesized`) and `scroll` (SendInput wheel via `send_wheel_synthesized`) included. The activation and restoration are scoped to that action; keyboard tools report focus-borrowed duration and restoration state. |
 
 > **macOS is the source of truth: `background` never alters the screen.**
 > Earlier Windows builds "cheated" in background with three tricks that this
@@ -47,6 +48,22 @@ strict no-foreground:
 > `delivery_mode:"foreground"` (the rung where fronting is explicitly opted
 > into). A `background` call will never raise, restack, flash, or steal focus.
 
+### Per-call foreground fallback: `allow_foreground_fallback`
+
+`press_key`, `hotkey`, and `type_text` also accept
+`allow_foreground_fallback:true`. This is a per-call opt-in, not a setting and
+not a hint to front eagerly. It is valid only when `delivery_mode` is omitted:
+the driver still tries the background route first and uses foreground SendInput
+only after the background route is known to be unavailable. Explicit
+`delivery_mode:"background"` is strict and conflicts with the flag; explicit
+`delivery_mode:"foreground"` already is the foreground rung.
+
+When foreground delivery borrows focus, the result reports
+`focus_borrowed_ms`, `focus_borrowed`, and `foreground_restored` (also nested
+under `focus`). The previous foreground window is restored before the tool
+returns; if restoration cannot be confirmed the result says so instead of
+claiming a clean restore.
+
 > **Removed: the legacy `"auto"` mode.** Earlier builds had a third
 > Windows-only `dispatch:"auto"` mode (silent SendInput fallback on
 > known-problematic targets). It was removed in the macOS-alignment pass
@@ -56,17 +73,17 @@ strict no-foreground:
 > have notes/snippets that pass `dispatch:"auto"`, switch to an explicit
 > `delivery_mode:"foreground"` for the cases that need fronting.
 
-### Always try `delivery_mode:"background"` first
+### Always try the background route first
 
-The hit-test fallback above means **`delivery_mode:"background"` is the correct
+The hit-test fallback above means **omitting `delivery_mode` is the correct
 default even when the target is a XAML host whose input stack drops raw
 PostMessage** (UWP Calculator, Win11 Notepad, WinUI3 apps, etc.). cua-driver
 turns the pixel coord into a UIA Invoke at that point and delivers
 through the accessibility channel: no flash, no focus steal. Only
-escalate to `delivery_mode:"foreground"` when you actually see a
-`background_unavailable` structured error. Retry only that action with
-`delivery_mode:"foreground"`; cua-driver briefly activates the target, delivers
-the input, and restores the previous foreground.
+escalate to `delivery_mode:"foreground"` or an authorized foreground fallback
+when you actually see a `background_unavailable` structured error. Retry only
+that action; cua-driver briefly activates the target, delivers the input, and
+restores the previous foreground.
 
 Empirical: pixel-clicks via `delivery_mode:"background"` against the UWP
 Calculator on Win11 (Number-pad buttons + operators) consistently
@@ -75,6 +92,27 @@ resolve through `try_invoke_in_window_at_point` and produce
 flash. `delivery_mode:"foreground"` on the same coords also works but
 flashes the Calculator window foreground for ~40 ms: it's the
 costlier path; only use it for surfaces with no UIA peer.
+
+### XAML hotkey fallback chain
+
+For a modern XAML / WinUI / UWP target, `hotkey` does not post keyboard
+messages blindly. It uses a bounded chain:
+
+1. scan the exposed UIA subtree for an exact `AcceleratorKey` or a
+   `(Ctrl+X)`-style name hint and invoke that element;
+2. if the target already owns keyboard focus, expand a small number of
+   collapsed menu-like UIA nodes through `ExpandCollapse`, rescan, and collapse
+   what it opened when nothing is invoked;
+3. only with `delivery_mode:"foreground"` or
+   `allow_foreground_fallback:true`, deliver the chord through SendInput while
+   borrowing foreground, then restore the previous foreground window.
+
+A UIA activation error stops the chain: the element may already have fired, so
+the driver does not replay the chord through SendInput. An incomplete or
+timed-out scan also stops before foreground input because an activation may
+still be in flight. Without foreground opt-in, a completed scan miss is a
+refusal whose structured content includes a `next_call` object with
+`allow_foreground_fallback:true`.
 
 `background_unavailable` error shape:
 

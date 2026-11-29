@@ -64,8 +64,12 @@ impl Tool for TypeTextTool {
                 and Tab stay real key presses. A positive value sends one key per \
                 character with that pause, for debounced search boxes and \
                 autocomplete. If a target takes only part of a batch, the rest is \
-                retyped one paced key at a time. Ignored on the UIA path (SetValue is \
-                atomic).".into(),
+                retyped one paced key at a time. Ignored on the UIA path (SetValue is atomic). \
+                `delivery_mode:\"foreground\"` is the explicit SendInput rung. When \
+                delivery_mode is omitted, `allow_foreground_fallback:true` permits that rung \
+                only after the driver determines background delivery would be dropped; it \
+                restores the prior foreground and reports `focus_borrowed_ms`. Never combine \
+                the flag with delivery_mode:\"background\".".into(),
             input_schema: json!({
                 "type":"object","required":["text"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -77,7 +81,8 @@ impl Tool for TypeTextTool {
                     "x":{"type":"number","description":"Window-local screenshot-pixel X of the field to type into — the element px action form. Pass x,y (no element_token) and the tool pixel-clicks there to establish real renderer focus, then types. Use for Chromium/Electron inputs the UIA/WM_CHAR path can't reach. Read straight off the get_window_state PNG, same convention as click."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y of the field (see x)."},
                     "delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"Milliseconds between characters. Default 0 sends batched key events; a positive value sends one key per character with this pause."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema(),
+                    "allow_foreground_fallback": cua_driver_core::tool_schema::allow_foreground_fallback_schema()
                 },"additionalProperties":false
             }),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -119,12 +124,14 @@ impl Tool for TypeTextTool {
             })
             .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Typed {text_len} character(s) into the foreground application (scope:desktop)."
+                Ok(Ok(report)) => ToolResult::text(format!(
+                    "Typed {text_len} character(s) into the foreground application (scope:desktop). {}",
+                    report.sentence()
                 ))
                 .with_structured(json!({
                     "scope": "desktop", "path": "SendInput", "characters": text_len,
-                    "effect": "unverifiable"
+                    "effect": "unverifiable",
+                    "focus": report.structured_fields(),
                 })),
                 Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
                 Err(error) => ToolResult::error(format!("desktop type task failed: {error}")),
@@ -155,6 +162,11 @@ impl Tool for TypeTextTool {
             return refusal;
         }
         let delivery = DeliveryMode::from_args(&args);
+        let allow_foreground_fallback =
+            match crate::input::delivery::allow_foreground_fallback_opt_in(&args, delivery) {
+                Ok(allow) => allow,
+                Err(result) => return result,
+            };
 
         // ── px form: focus by pixel-click, then type into the focused element ──
         // Pass x,y (no element_token) for an *element px action*: pixel-click the
@@ -198,10 +210,11 @@ impl Tool for TypeTextTool {
 
         // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
         // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
-        // target makes that a no-op while the value still gets set. Safe because
-        // type_text never uses the SendInput foreground-swap path. No-op for
-        // delivery_mode:"foreground" and when no window_id was given.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
+        // target makes that a no-op while the value still gets set. The guard is
+        // removed before the SendInput foreground path so it cannot defeat an
+        // explicit foreground opt-in. No-op for delivery_mode:"foreground" and
+        // when no window_id was given.
+        let mut noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
             (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(
                 windows::Win32::Foundation::HWND(h as *mut _),
             )),
@@ -256,15 +269,20 @@ impl Tool for TypeTextTool {
         // dropping the text at the prompt (observed on Windows 11 ARM64).
         // Classify terminal delivery before the foreground SendInput branch so
         // an explicit foreground retry cannot bypass the hard refusal.
+        let mut foreground_fallback = false;
         match crate::terminal::type_text_policy(hwnd, delivery.is_foreground()) {
             crate::terminal::TypeTextPolicy::Unsupported => {
                 return crate::terminal::native_consolehost_type_text_error(hwnd);
             }
             crate::terminal::TypeTextPolicy::ForegroundRequired => {
-                return crate::input::delivery::background_unavailable_error(
-                    hwnd,
-                    EventKind::TextInput,
-                );
+                if allow_foreground_fallback {
+                    foreground_fallback = true;
+                } else {
+                    return crate::input::delivery::background_unavailable_error(
+                        hwnd,
+                        EventKind::TextInput,
+                    );
+                }
             }
             crate::terminal::TypeTextPolicy::Supported => {}
         }
@@ -276,10 +294,14 @@ impl Tool for TypeTextTool {
             && (crate::input::delivery::would_be_silently_dropped(hwnd, EventKind::TextInput)
                 || (elem_idx.is_none() && crate::input::delivery::is_wpf_target_window(hwnd)))
         {
-            return crate::input::delivery::background_unavailable_error(
-                hwnd,
-                EventKind::TextInput,
-            );
+            if allow_foreground_fallback {
+                foreground_fallback = true;
+            } else {
+                return crate::input::delivery::background_unavailable_error(
+                    hwnd,
+                    EventKind::TextInput,
+                );
+            }
         }
         // delivery_mode:"foreground" — explicit SendInput Unicode with a brief
         // foreground swap (send_text_synthesized), symmetric with press_key's
@@ -288,7 +310,15 @@ impl Tool for TypeTextTool {
         // silently dropped. Honest by construction: if the foreground swap is
         // rejected (daemon not at UIAccess integrity), it returns an error
         // rather than a false success.
-        if delivery == DeliveryMode::Foreground {
+        let use_foreground_delivery = delivery == DeliveryMode::Foreground || foreground_fallback;
+        if use_foreground_delivery {
+            // A fallback decision is made only after the target class is known,
+            // while the background no-activate guard was armed earlier. Remove
+            // it before the explicit foreground transaction or the guard would
+            // defeat the very activation the caller opted into.
+            drop(noact.take());
+        }
+        if use_foreground_delivery {
             if elem_idx.is_none()
                 && args.get("element_token").is_none()
                 && args.get("x").is_none()
@@ -353,8 +383,14 @@ impl Tool for TypeTextTool {
             })
             .await;
             return match r {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput (delivery_mode:foreground)."
+                Ok(Ok(report)) => ToolResult::text(format!(
+                    "✅ Typed {text_len} char(s) on pid {raw_pid} via SendInput ({}). {}",
+                    if foreground_fallback {
+                        "allow_foreground_fallback"
+                    } else {
+                        "delivery_mode:foreground"
+                    },
+                    report.sentence()
                 ))
                 .with_structured(serde_json::json!({
                     "path": "key_events",
@@ -363,9 +399,14 @@ impl Tool for TypeTextTool {
                     // driver can't confirm the effect → unverifiable. No escalation:
                     // foreground IS the escalated rung (mirrors macOS PATH_KEY_EVENTS_FG).
                     "effect": "unverifiable",
+                    "focus": report.structured_fields(),
+                    "focus_borrowed": report.borrowed,
+                    "focus_borrowed_ms": report.duration_ms,
+                    "foreground_restored": report.previous_foreground_restored,
+                    "foreground_fallback": foreground_fallback,
                 })),
                 Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
-                Err(e)     => ToolResult::error(format!("Task error: {e}")),
+                Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
 
@@ -406,7 +447,7 @@ impl Tool for TypeTextTool {
         // ── Automatic routing — the caller need not know the framework. ──
         // 1. With an element_index, try UIA ValuePattern.SetValue first: it works
         //    for WPF / WinForms / UWP / XAML and many web inputs, sets the value
-        //    through the accessibility channel (no keystrokes), and the `_noact`
+        //    through the accessibility channel (no keystrokes), and the `noact`
         //    guard blocks any self-foreground — so it never raises. Auto-falls-
         //    back to the WM_CHAR path below if the element has no ValuePattern
         //    (most legacy Win32 EDITs consume WM_CHAR fine without focus steal).

@@ -45,7 +45,12 @@ impl Tool for PressKeyTool {
                 array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a \
                 cleaner surface.\n\n\
                 `element_token` focuses the cached UIA element before sending the key; the \
-                top-level window remains backgrounded when delivery_mode is background.".into(),
+                top-level window remains backgrounded when delivery_mode is background. \
+                `delivery_mode:\"foreground\"` is the explicit SendInput rung. When \
+                delivery_mode is omitted, `allow_foreground_fallback:true` permits that rung \
+                only after the driver determines background delivery would be dropped; it \
+                restores the prior foreground and reports `focus_borrowed_ms`. Never combine \
+                the flag with delivery_mode:\"background\".".into(),
             input_schema: json!({
                 "type":"object","required":["key"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -57,7 +62,8 @@ impl Tool for PressKeyTool {
                     "x":{"type":"number","description":"Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the key. Use when the key must go to a Chromium/Electron surface the UIA path can't focus. Pass with y, no element_token."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y (see x)."},
                     "window_id":{"type":"integer","description":"HWND for the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema(),
+                    "allow_foreground_fallback": cua_driver_core::tool_schema::allow_foreground_fallback_schema()
                 },"additionalProperties":false
             }),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -89,12 +95,14 @@ impl Tool for PressKeyTool {
             })
             .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Sent {key_display} to the foreground application (scope:desktop)."
+                Ok(Ok(report)) => ToolResult::text(format!(
+                    "Sent {key_display} to the foreground application (scope:desktop). {}",
+                    report.sentence()
                 ))
                 .with_structured(json!({
                     "scope": "desktop", "path": "SendInput", "key": key_display,
-                    "effect": "unverifiable"
+                    "effect": "unverifiable",
+                    "focus": report.structured_fields(),
                 })),
                 Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
                 Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
@@ -116,6 +124,11 @@ impl Tool for PressKeyTool {
         };
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
         let delivery = DeliveryMode::from_args(&args);
+        let allow_foreground_fallback =
+            match crate::input::delivery::allow_foreground_fallback_opt_in(&args, delivery) {
+                Ok(allow) => allow,
+                Err(result) => return result,
+            };
         // Swift requires window_id when element_index is supplied — ports the
         // same validation.
 
@@ -189,10 +202,15 @@ impl Tool for PressKeyTool {
         } else {
             EventKind::KeyCombo
         };
+        let mut foreground_fallback = false;
         if delivery.is_background()
             && crate::input::delivery::would_be_silently_dropped(hwnd, event_kind)
         {
-            return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
+            if allow_foreground_fallback {
+                foreground_fallback = true;
+            } else {
+                return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
+            }
         }
 
         // The px form's focus click already moved the cursor. Otherwise place
@@ -210,16 +228,19 @@ impl Tool for PressKeyTool {
         // WS_EX_NOACTIVATE. Their proven-safe pixel route establishes renderer
         // focus with a posted click, so reuse that route at the AX element's
         // cached center.
+        let use_foreground_delivery = delivery == DeliveryMode::Foreground || foreground_fallback;
         let background_webview_focus = elem_idx.is_some()
+            && !use_foreground_delivery
             && delivery.is_background()
             && crate::input::has_chromium_descendant(hwnd);
-        let mut noact = if elem_idx.is_some() && delivery.is_background() {
-            Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-            ))
-        } else {
-            None
-        };
+        let mut noact =
+            if elem_idx.is_some() && !use_foreground_delivery && delivery.is_background() {
+                Some(crate::input::NoActivateGuard::arm(
+                    windows::Win32::Foundation::HWND(hwnd as *mut _),
+                ))
+            } else {
+                None
+            };
         if let Some(idx) = elem_idx.filter(|_| background_webview_focus) {
             let Some((cx, cy)) = admitted.as_ref().map(|element| element.center) else {
                 return ToolResult::error(format!(
@@ -259,7 +280,7 @@ impl Tool for PressKeyTool {
             {
                 return error;
             }
-        } else if elem_idx.is_some() && delivery != DeliveryMode::Foreground {
+        } else if elem_idx.is_some() && !use_foreground_delivery {
             let focused = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -290,7 +311,7 @@ impl Tool for PressKeyTool {
         // Foreground: send_key_synthesized takes the SetForegroundWindow path.
         // Skipped when px-focus already fronted/clicked the target — the key then
         // goes via the plain background post path below.
-        if !px_focus && delivery == DeliveryMode::Foreground {
+        if !px_focus && use_foreground_delivery {
             let focus_target = elem_idx.map(|idx| {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
@@ -310,11 +331,27 @@ impl Tool for PressKeyTool {
             })
             .await;
             return match send_result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
-                )),
+                Ok(Ok(report)) => ToolResult::text(format!(
+                    "✅ Sent {key_display} via SendInput on pid {raw_pid} ({}). {}",
+                    if foreground_fallback {
+                        "allow_foreground_fallback"
+                    } else {
+                        "delivery_mode:foreground"
+                    },
+                    report.sentence()
+                ))
+                .with_structured(json!({
+                    "path": "SendInput",
+                    "key": key_display,
+                    "effect": "unverifiable",
+                    "focus": report.structured_fields(),
+                    "focus_borrowed": report.borrowed,
+                    "focus_borrowed_ms": report.duration_ms,
+                    "foreground_restored": report.previous_foreground_restored,
+                    "foreground_fallback": foreground_fallback,
+                })),
                 Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
-                Err(e)     => ToolResult::error(format!("Task error: {e}")),
+                Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
         let result = tokio::task::spawn_blocking({

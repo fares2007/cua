@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+* **cua-driver:** add an opt-in Windows keyboard foreground fallback chain. XAML hotkeys first use UIA accelerator activation and bounded menu expansion, then may use SendInput only with `delivery_mode:"foreground"` or per-call `allow_foreground_fallback:true`; `press_key` and `type_text` can use the same explicit fallback when background delivery is known to be dropped. Foreground keyboard results report focus-borrowed duration and restoration state.
+
 ## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
 
 

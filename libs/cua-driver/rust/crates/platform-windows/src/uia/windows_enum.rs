@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use cua_driver_core::single_flight::SingleFlight;
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
@@ -26,13 +26,14 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationElement,
+    IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationTogglePattern, TreeScope_Children, TreeScope_Subtree,
-    UIA_AcceleratorKeyPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_PROPERTY_ID,
+    UIA_AcceleratorKeyPropertyId, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
+    UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
 };
 
 /// HRESULT for "COM already initialized in another mode on this thread."
@@ -532,6 +533,41 @@ fn try_invoke_in_window_at_point_unbounded(
     }
 }
 
+/// The result of one accelerator search. `scanned` is the element count of
+/// the tree pass that produced it; `menu_expansions` counts only menus this
+/// search expanded itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AcceleratorScanReport {
+    pub status: AcceleratorScanStatus,
+    pub scanned: usize,
+    pub menu_expansions: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcceleratorScanStatus {
+    Invoked,
+    NotFound,
+    NoActivationPattern,
+}
+
+/// Whether accelerator resolution failed before any activation was attempted
+/// (`Scan`) or while a matched element's activation pattern was already in
+/// flight (`Activation`). Only the first kind may fall through to another
+/// input route; the second is effect-ambiguous and must not be replayed.
+#[derive(Debug)]
+pub(crate) enum AcceleratorInvokeError {
+    Scan(anyhow::Error),
+    Activation(anyhow::Error),
+}
+
+impl AcceleratorInvokeError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Scan(error) | Self::Activation(error) => error,
+        }
+    }
+}
+
 /// Find a descendant of `hwnd` whose UIA `AcceleratorKey` property matches
 /// `combo` (e.g. `ctrl+s`) and fire its `InvokePattern`.
 ///
@@ -540,123 +576,424 @@ fn try_invoke_in_window_at_point_unbounded(
 /// This helper keeps that routing narrow by requiring an advertised
 /// AcceleratorKey match before invoking anything.
 pub fn try_invoke_accelerator_in_window(hwnd: isize, combo: &str) -> anyhow::Result<(bool, usize)> {
+    match scan_accelerator_in_window(hwnd, combo) {
+        Ok(report) => Ok((
+            report.status == AcceleratorScanStatus::Invoked,
+            report.scanned,
+        )),
+        Err(error) => Err(error.into_anyhow()),
+    }
+}
+
+/// Scan the currently exposed UIA subtree for `combo`. Hidden menu items are
+/// not instantiated by many XAML apps; [`scan_accelerator_expanding_menus`]
+/// is the separate, explicit second rung for those.
+pub(crate) fn scan_accelerator_in_window(
+    hwnd: isize,
+    combo: &str,
+) -> Result<AcceleratorScanReport, AcceleratorInvokeError> {
     let combo = combo.to_owned();
     run_uia_with_deadline_cancelable(
         "accelerator invoke",
         SUBTREE_OP_TIMEOUT,
         "keyboard message delivery",
-        move |cancelled| try_invoke_accelerator_in_window_unbounded(hwnd, &combo, &cancelled),
+        move |cancelled| scan_accelerator_in_window_unbounded(hwnd, &combo, &cancelled),
     )
     .unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
+        Err(AcceleratorInvokeError::Scan(anyhow::anyhow!(
             "UIA accelerator scan exceeded {}ms; a UIA provider in the target app is likely unresponsive",
             SUBTREE_OP_TIMEOUT.as_millis()
-        ))
+        )))
     })
 }
 
-fn try_invoke_accelerator_in_window_unbounded(
+/// The background UIA menu rung: expand collapsed menu-like nodes through
+/// their ExpandCollapse pattern, rescanning after each expansion, and collapse
+/// what this scan opened when no command is invoked. It never activates the
+/// window. Expansion is deliberately limited to MenuItem/SplitButton nodes and
+/// menu-named buttons that expose ExpandCollapse; invoking an arbitrary
+/// Invoke-only button could run an unrelated command.
+pub(crate) fn scan_accelerator_expanding_menus(
+    hwnd: isize,
+    combo: &str,
+) -> Result<AcceleratorScanReport, AcceleratorInvokeError> {
+    let combo = combo.to_owned();
+    run_uia_with_deadline_cancelable(
+        "accelerator menu expansion",
+        SUBTREE_OP_TIMEOUT,
+        "keyboard message delivery",
+        move |cancelled| scan_accelerator_expanding_menus_unbounded(hwnd, &combo, &cancelled),
+    )
+    .unwrap_or_else(|_| {
+        Err(AcceleratorInvokeError::Scan(anyhow::anyhow!(
+            "UIA accelerator menu scan exceeded {}ms; a UIA provider in the target app is likely unresponsive",
+            SUBTREE_OP_TIMEOUT.as_millis()
+        )))
+    })
+}
+
+fn accelerator_context(
+    hwnd: isize,
+    combo: &str,
+) -> Result<(IUIAutomation, IUIAutomationElement, String), AcceleratorInvokeError> {
+    if hwnd == 0 {
+        return Err(AcceleratorInvokeError::Scan(anyhow::anyhow!(
+            "invalid target hwnd 0"
+        )));
+    }
+    let target = canonical_accelerator(combo).ok_or_else(|| {
+        AcceleratorInvokeError::Scan(anyhow::anyhow!("invalid accelerator combo `{combo}`"))
+    })?;
+    let uia = get_uia().ok_or_else(|| {
+        AcceleratorInvokeError::Scan(anyhow::anyhow!("UI Automation is unavailable"))
+    })?;
+    let root = unsafe {
+        uia.ElementFromHandle(HWND(hwnd as *mut _))
+            .with_context(|| format!("ElementFromHandle(0x{hwnd:x}) failed"))
+    }
+    .map_err(AcceleratorInvokeError::Scan)?;
+    Ok((uia, root, target))
+}
+
+fn scan_accelerator_in_window_unbounded(
     hwnd: isize,
     combo: &str,
     cancelled: &AtomicBool,
-) -> anyhow::Result<(bool, usize)> {
+) -> Result<AcceleratorScanReport, AcceleratorInvokeError> {
     // Keep this first so COM interfaces drop before CoUninitialize.
     let _com = ComInit::new();
-    if hwnd == 0 {
-        bail!("invalid target hwnd 0");
-    }
-    let target = canonical_accelerator(combo)
-        .ok_or_else(|| anyhow::anyhow!("invalid accelerator combo `{combo}`"))?;
-    let uia = get_uia().ok_or_else(|| anyhow::anyhow!("UI Automation is unavailable"))?;
-
+    let (uia, root, target) = accelerator_context(hwnd, combo)?;
     unsafe {
-        let root = uia
-            .ElementFromHandle(HWND(hwnd as *mut _))
-            .with_context(|| format!("ElementFromHandle(0x{hwnd:x}) failed"))?;
         let cond = uia
             .CreateTrueCondition()
-            .context("CreateTrueCondition failed")?;
+            .context("CreateTrueCondition failed")
+            .map_err(AcceleratorInvokeError::Scan)?;
         let arr = root
             .FindAll(TreeScope_Subtree, &cond)
-            .with_context(|| format!("FindAll(TreeScope_Subtree) on 0x{hwnd:x} failed"))?;
-        let count = arr.Length().unwrap_or(0);
-        let mut matched_failure: Option<String> = None;
+            .with_context(|| format!("FindAll(TreeScope_Subtree) on 0x{hwnd:x} failed"))
+            .map_err(AcceleratorInvokeError::Scan)?;
+        let (hit, scanned) = scan_accelerator_elements(&arr, &target, hwnd, cancelled)
+            .map_err(AcceleratorInvokeError::Scan)?;
+        accelerator_hit_result(hit, scanned, 0)
+    }
+}
 
-        for i in 0..count {
-            let elem = match arr.GetElement(i) {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::debug!(
-                        target: "uia_windows_enum",
-                        "GetElement({i}) failed while scanning accelerator {combo}: {e}"
-                    );
-                    continue;
-                }
-            };
-            // Primary match: the UIA AcceleratorKey property — the conventional
-            // place a WinUI / XAML control advertises its shortcut.
-            let mut accelerator: Option<String> =
-                read_current_bstr(&elem, UIA_AcceleratorKeyPropertyId);
-            // Fallback match: many shipping XAML apps (e.g. modern Notepad)
-            // don't set AcceleratorKey at all and instead encode the shortcut
-            // in the visible element name as a parenthetical hint like
-            // "Bold (Ctrl+B)". Scan the Name property for that pattern so
-            // toolbar buttons remain reachable via hotkey.
-            if accelerator.is_none() {
-                if let Some(name) =
-                    read_current_bstr(&elem, windows::Win32::UI::Accessibility::UIA_NamePropertyId)
-                {
-                    if let Some(extracted) = extract_shortcut_from_name(&name) {
-                        accelerator = Some(extracted);
-                    }
+const MAX_MENU_EXPANSIONS: usize = 4;
+const MENU_EXPANSION_SETTLE: Duration = Duration::from_millis(80);
+
+fn scan_accelerator_expanding_menus_unbounded(
+    hwnd: isize,
+    combo: &str,
+    cancelled: &AtomicBool,
+) -> Result<AcceleratorScanReport, AcceleratorInvokeError> {
+    // Keep this first so COM interfaces drop before CoUninitialize.
+    let _com = ComInit::new();
+    let (uia, root, target) = accelerator_context(hwnd, combo)?;
+    let cond = unsafe {
+        uia.CreateTrueCondition()
+            .context("CreateTrueCondition failed")
+            .map_err(AcceleratorInvokeError::Scan)?
+    };
+    let mut expanded: Vec<IUIAutomationExpandCollapsePattern> = Vec::new();
+    let mut expansions = 0usize;
+    let mut scanned = 0usize;
+    let mut status = AcceleratorScanStatus::NotFound;
+    let mut result: Result<(), AcceleratorInvokeError> = Ok(());
+
+    'scan: loop {
+        let arr = unsafe {
+            match root.FindAll(TreeScope_Subtree, &cond) {
+                Ok(arr) => arr,
+                Err(error) => {
+                    result = Err(AcceleratorInvokeError::Scan(
+                        anyhow::Error::new(error)
+                            .context(format!("FindAll(TreeScope_Subtree) on 0x{hwnd:x} failed")),
+                    ));
+                    break 'scan;
                 }
             }
-            let accelerator = match accelerator {
-                Some(a) => a,
-                None => continue,
+        };
+        let (hit, count) =
+            match unsafe { scan_accelerator_elements(&arr, &target, hwnd, cancelled) } {
+                Ok(scan) => scan,
+                Err(error) => {
+                    result = Err(AcceleratorInvokeError::Scan(error));
+                    break 'scan;
+                }
             };
-            let Some(candidate) = canonical_accelerator(&accelerator) else {
-                continue;
-            };
-            if candidate != target {
-                continue;
+        scanned = count;
+        match hit {
+            AcceleratorElementHit::Invoked => {
+                status = AcceleratorScanStatus::Invoked;
+                break 'scan;
             }
+            AcceleratorElementHit::NoActivationPattern => {
+                status = AcceleratorScanStatus::NoActivationPattern;
+                break 'scan;
+            }
+            AcceleratorElementHit::ActivationFailed(error) => {
+                result = Err(AcceleratorInvokeError::Activation(error));
+                break 'scan;
+            }
+            AcceleratorElementHit::Cancelled => {
+                result = Err(AcceleratorInvokeError::Scan(anyhow::anyhow!(
+                    "UIA accelerator menu scan was cancelled before completion"
+                )));
+                break 'scan;
+            }
+            AcceleratorElementHit::None => {}
+        }
+        if expansions >= MAX_MENU_EXPANSIONS {
+            break 'scan;
+        }
+        let count = unsafe { arr.Length() }.unwrap_or(0);
+        let Some(expander) = (unsafe { collapsed_menu_expander(&arr, count) }) else {
+            break 'scan;
+        };
+        let expansion =
+            crate::uia::fg_bypass::run_with_uwp_bypass(hwnd, || unsafe { expander.Expand() });
+        if let Err(error) = expansion {
+            result = Err(AcceleratorInvokeError::Scan(
+                anyhow::Error::new(error)
+                    .context("ExpandCollapse.Expand failed while searching menu accelerators"),
+            ));
+            break 'scan;
+        }
+        expanded.push(expander);
+        expansions += 1;
+        std::thread::sleep(MENU_EXPANSION_SETTLE);
+        if cancelled.load(Ordering::Acquire) {
+            result = Err(AcceleratorInvokeError::Scan(anyhow::anyhow!(
+                "UIA accelerator menu scan was cancelled after a menu expansion"
+            )));
+            break 'scan;
+        }
+    }
 
-            if cancelled.load(Ordering::Acquire) {
+    if status != AcceleratorScanStatus::Invoked {
+        for expander in expanded.iter().rev() {
+            let _ =
+                crate::uia::fg_bypass::run_with_uwp_bypass(hwnd, || unsafe { expander.Collapse() });
+        }
+    }
+    result.map(|()| AcceleratorScanReport {
+        status,
+        scanned,
+        menu_expansions: expansions,
+    })
+}
+
+fn accelerator_hit_result(
+    hit: AcceleratorElementHit,
+    scanned: usize,
+    menu_expansions: usize,
+) -> Result<AcceleratorScanReport, AcceleratorInvokeError> {
+    match hit {
+        AcceleratorElementHit::Invoked => Ok(AcceleratorScanReport {
+            status: AcceleratorScanStatus::Invoked,
+            scanned,
+            menu_expansions,
+        }),
+        AcceleratorElementHit::NoActivationPattern => Ok(AcceleratorScanReport {
+            status: AcceleratorScanStatus::NoActivationPattern,
+            scanned,
+            menu_expansions,
+        }),
+        AcceleratorElementHit::None | AcceleratorElementHit::Cancelled => {
+            Ok(AcceleratorScanReport {
+                status: AcceleratorScanStatus::NotFound,
+                scanned,
+                menu_expansions,
+            })
+        }
+        AcceleratorElementHit::ActivationFailed(error) => {
+            Err(AcceleratorInvokeError::Activation(error))
+        }
+    }
+}
+
+enum AcceleratorElementHit {
+    None,
+    Invoked,
+    NoActivationPattern,
+    ActivationFailed(anyhow::Error),
+    Cancelled,
+}
+
+/// Scan one already materialized element array for `target` and activate the
+/// first exact canonical accelerator match. The element array is a snapshot:
+/// callers that expand a menu must call this again on a fresh `FindAll`.
+unsafe fn scan_accelerator_elements(
+    arr: &IUIAutomationElementArray,
+    target: &str,
+    host_hwnd: isize,
+    cancelled: &AtomicBool,
+) -> anyhow::Result<(AcceleratorElementHit, usize)> {
+    let count = arr.Length().unwrap_or(0);
+    for i in 0..count {
+        let elem = match arr.GetElement(i) {
+            Ok(e) => e,
+            Err(e) => {
                 tracing::debug!(
                     target: "uia_windows_enum",
-                    "UIA accelerator invoke cancelled before activation"
+                    "GetElement({i}) failed while scanning accelerator {target}: {e}"
                 );
-                return Ok((false, count as usize));
+                continue;
             }
-            // Pattern fallback chain. Different XAML controls expose
-            // different "activation" patterns: a Save button uses Invoke, a
-            // Bold toggle uses Toggle, a list item uses SelectionItem. Try
-            // Invoke first (the conventional shortcut handler), then Toggle
-            // (Bold/Italic/etc.). The Notepad toolbar in particular has Bold
-            // as a TogglePattern button — calling .Invoke on it returns the
-            // misleading "operation completed successfully (0x00000000)"
-            // error because Invoke isn't supported on the element.
-            match try_invoke_via_patterns(&elem, hwnd, cancelled) {
-                Ok(true) => return Ok((true, count as usize)),
-                Ok(false) => {
-                    matched_failure = Some(format!(
-                        "matched AcceleratorKey `{accelerator}`, but the element exposes \
-                         neither InvokePattern nor TogglePattern"
-                    ));
-                }
-                Err(e) => {
-                    matched_failure = Some(format!(
-                        "matched AcceleratorKey `{accelerator}`, but Invoke / Toggle failed: {e}"
-                    ));
+        };
+        // Primary match: the UIA AcceleratorKey property — the conventional
+        // place a WinUI / XAML control advertises its shortcut.
+        let mut accelerator: Option<String> =
+            read_current_bstr(&elem, UIA_AcceleratorKeyPropertyId);
+        // Fallback match: many shipping XAML apps (e.g. modern Notepad)
+        // don't set AcceleratorKey at all and instead encode the shortcut
+        // in the visible element name as a parenthetical hint like
+        // "Bold (Ctrl+B)". Scan the Name property for that pattern so
+        // toolbar buttons remain reachable via hotkey.
+        if accelerator.is_none() {
+            if let Some(name) =
+                read_current_bstr(&elem, windows::Win32::UI::Accessibility::UIA_NamePropertyId)
+            {
+                if let Some(extracted) = extract_shortcut_from_name(&name) {
+                    accelerator = Some(extracted);
                 }
             }
+        }
+        let accelerator = match accelerator {
+            Some(a) => a,
+            None => continue,
+        };
+        let Some(candidate) = canonical_accelerator(&accelerator) else {
+            continue;
+        };
+        if candidate != target {
+            continue;
         }
 
-        if let Some(reason) = matched_failure {
-            bail!("{reason}");
+        if cancelled.load(Ordering::Acquire) {
+            tracing::debug!(
+                target: "uia_windows_enum",
+                "UIA accelerator invoke cancelled before activation"
+            );
+            return Ok((AcceleratorElementHit::Cancelled, count as usize));
         }
-        Ok((false, count as usize))
+        // Pattern fallback chain. Different XAML controls expose
+        // different "activation" patterns: a Save button uses Invoke, a
+        // Bold toggle uses Toggle, a list item uses SelectionItem. Try
+        // Invoke first (the conventional shortcut handler), then Toggle
+        // (Bold/Italic/etc.). The Notepad toolbar in particular has Bold
+        // as a TogglePattern button — calling .Invoke on it returns the
+        // misleading "operation completed successfully (0x00000000)"
+        // error because Invoke isn't supported on the element.
+        match try_invoke_via_patterns(&elem, host_hwnd, cancelled) {
+            Ok(true) => return Ok((AcceleratorElementHit::Invoked, count as usize)),
+            Ok(false) => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok((AcceleratorElementHit::Cancelled, count as usize));
+                }
+                return Ok((AcceleratorElementHit::NoActivationPattern, count as usize));
+            }
+            Err(error) => {
+                return Ok((
+                    AcceleratorElementHit::ActivationFailed(anyhow::anyhow!(
+                        "matched AcceleratorKey `{accelerator}`, but Invoke / Toggle failed: {error}"
+                    )),
+                    count as usize,
+                ));
+            }
+        }
+    }
+    Ok((AcceleratorElementHit::None, count as usize))
+}
+
+/// A menu opener whose expansion is reversible through ExpandCollapse.
+/// Invoke-only buttons are not accepted: their Invoke can be the command
+/// itself rather than "open a menu".
+unsafe fn collapsed_menu_expander(
+    arr: &IUIAutomationElementArray,
+    count: i32,
+) -> Option<IUIAutomationExpandCollapsePattern> {
+    use windows::Win32::UI::Accessibility::UIA_ExpandCollapsePatternId;
+
+    for i in 0..count {
+        let Ok(elem) = arr.GetElement(i) else {
+            continue;
+        };
+        let Ok(control_type) = elem.CurrentControlType() else {
+            continue;
+        };
+        if !menu_expander_control(&elem, control_type) {
+            continue;
+        }
+        let enabled = elem.CurrentIsEnabled().ok().map(|value| value.as_bool());
+        if enabled == Some(false) {
+            continue;
+        }
+        let Ok(pattern) = elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) else {
+            continue;
+        };
+        let Ok(expander) = pattern.cast::<IUIAutomationExpandCollapsePattern>() else {
+            continue;
+        };
+        if expander.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Collapsed) {
+            return Some(expander);
+        }
+    }
+    None
+}
+
+fn menu_expander_control(elem: &IUIAutomationElement, control_type: UIA_CONTROLTYPE_ID) -> bool {
+    if matches!(
+        control_type,
+        UIA_MenuItemControlTypeId | UIA_SplitButtonControlTypeId
+    ) {
+        return true;
+    }
+    if control_type != UIA_ButtonControlTypeId {
+        return false;
+    }
+    let name = read_current_bstr(elem, windows::Win32::UI::Accessibility::UIA_NamePropertyId)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let automation_id = read_current_bstr(elem, UIA_AutomationIdPropertyId)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.contains("menu") || automation_id.contains("menu")
+}
+
+/// Whether keyboard focus currently belongs to the target window and UIA can
+/// resolve a focused element. Menu expansion is deliberately conditional on
+/// this: expanding a menu in an inactive window would mutate visible UI the
+/// user is not working in, while a foreground target already owns that menu
+/// surface. UIA-provider failures are conservative `false`.
+pub(crate) fn target_has_focused_uia_element(hwnd: isize) -> bool {
+    run_uia_with_deadline(
+        "focused element probe",
+        Duration::from_millis(250),
+        "no menu expansion",
+        move || target_has_focused_uia_element_unbounded(hwnd),
+    )
+    .unwrap_or(false)
+}
+
+fn target_has_focused_uia_element_unbounded(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
+
+    let _com = ComInit::new();
+    if hwnd == 0 {
+        return false;
+    }
+    let target = HWND(hwnd as *mut _);
+    unsafe {
+        let target_root = GetAncestor(target, GA_ROOT);
+        let foreground = GetForegroundWindow();
+        if foreground.0.is_null() || GetAncestor(foreground, GA_ROOT) != target_root {
+            return false;
+        }
+        let Some(uia) = get_uia() else {
+            return false;
+        };
+        uia.GetFocusedElement().is_ok()
     }
 }
 
