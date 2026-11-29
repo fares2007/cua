@@ -5,6 +5,11 @@
 ### Features
 
 * **cua-driver:** accept `element_index` row numbers on element-targeting actions, with snapshot-safe stale refusals that name the repairing `get_window_state` call; `get_window_state` now prints one copyable element-action example, and invalid argument refusals suggest close valid spellings with minimal examples.
+* **cua-driver:** add `value_contains`, `name_contains`, and contains-scoped `case_insensitive` element predicates to `verify_state`.
+
+### Bug Fixes
+
+* **cua-driver:** verify positively identified native Windows documents such as Win11 Notepad's RichEdit editor without weakening the untrusted-web-document boundary, and preserve empty ValuePattern text as observable state.
 
 ## [0.68.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.67.0...cua-driver-rs-v0.68.0) (2026-11-28)
 
