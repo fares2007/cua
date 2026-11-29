@@ -58,6 +58,7 @@ impl Tool for DoubleClickTool {
                 "y":{"type":"number","description":"Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x."},
                 "coordinate_frame": coordinate_frame_schema(),
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "element_index": cua_driver_core::tool_schema::element_index_schema(),
                 "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."},
                 "delivery_mode": crate::input::delivery::delivery_mode_schema()
             },"additionalProperties":false}),

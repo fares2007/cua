@@ -78,6 +78,7 @@ fn def() -> &'static ToolDef {
                     "description": "Window ID. Omit with element_token."
                 },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "element_index": cua_driver_core::tool_schema::element_index_schema(),
                 "x": { "type": "number", "description": "Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types." },
                 "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
                 "delay_ms": {
@@ -230,7 +231,7 @@ impl Tool for TypeTextTool {
         let py = args.get("y").and_then(|v| v.as_f64());
         if px.is_some() && py.is_some() && element_index.is_some() {
             return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to type_text, not both.",
+                "Pass either element_index/element_token (ax) or x,y (px) to type_text, not both.",
             );
         }
 
@@ -268,7 +269,7 @@ impl Tool for TypeTextTool {
         }
 
         // ── px form: focus by pixel-click, then type into the focused element ──
-        // Pass x,y (no element_token) for an *element px action*: pixel-click the
+        // Pass x,y (no element_index or element_token) for an *element px action*: pixel-click the
         // field to give the Chromium/Electron renderer the real keyboard focus the
         // AX path can't, then fall through to the focused-element type path (which
         // escalates AX → CGEvent and lands once focused). Reuses ClickTool's exact

@@ -662,11 +662,12 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
-        codes: &["invalid_element_token"],
+        codes: &["invalid_element_token", "invalid_element_index"],
         build: |c| {
             RecoveryHint::new(
-                "Use element_token exactly as <snapshot_id>:<row> from the latest read of this window. \
-                 Read it again to get current tokens.",
+                "Use element_token exactly as <snapshot_id>:<row>, or element_index as a row \
+                 number, from the latest read of this window. Read it again to get current rows \
+                 and tokens.",
             )
             .call(c.read_window())
         },

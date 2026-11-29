@@ -367,14 +367,14 @@ When a cua-driver surprises you, diagnose cua-driver first:
   element at that pixel inside the target HWND, so it fell through
   to `PostMessage(WM_LBUTTONDOWN)`. For UWP / WebView2 surfaces,
   PostMessage silently no-ops: re-snapshot via
-  `get_window_state(pid, window_id)` and use `element_token` so the
-  daemon can invoke the cached UIA element by identity instead of by
-  point.
-- **`stale_element_token` / `No cached UIA state`?** You either
-  skipped `get_window_state` this turn or used a token from an older
-  snapshot. Snapshots are keyed on `(session, pid, window_id)`: tokens don't carry across windows of
-  the same app. Re-snapshot with the same window_id you're about to
-  click in.
+  `get_window_state(pid, window_id)` and use `element_index` or
+  `element_token` so the daemon can invoke the cached UIA element by identity
+  instead of by point.
+- **`stale_element_token` / `invalid_element_index` / `No cached UIA state`?**
+  You either skipped `get_window_state` this turn or used a target from an older
+  snapshot. Snapshots are keyed on `(session, pid, window_id)`: rows and tokens
+  don't carry across windows of the same app. Follow the refusal's `next_call`
+  to re-read the same window you're about to click in.
 - **`Invalid window handle (0x80070578)`?** The HWND you passed is
   stale (window closed, recreated). Re-resolve via `list_windows`.
 - **Large tree or repeated reads?** `get_window_state` returns one compact
@@ -514,14 +514,15 @@ Do not assume the window array is populated immediately on a cold launch.
 
 **Every action MUST be bracketed by `get_window_state(pid, window_id)`**:
 
-- **Before**: the pre-action snapshot resolves the `element_token`
-  you're about to use. Targets from previous turns are stale; the
+- **Before**: the pre-action snapshot resolves the `element_index` or
+  `element_token` you're about to use. Targets from previous turns are stale; the
   server replaces the snapshot on every read, keyed on
   `(session, pid, window_id)`, and lists the replaced ids in
   `invalidated_snapshot_ids`. Tokens from turn N don't resolve in turn
   N+1, and targets from window A don't resolve against window B of
   the same app. Skip this and element actions fail with
-  `stale_element_token`, which names the current snapshots.
+  `stale_element_token` or `invalid_element_index`; the refusal's
+  `next_call` is the `get_window_state` read that repairs it.
 - **After**: the post-action snapshot verifies the action actually
   landed. Without it you can't tell a silent no-op from a real
   effect. The UIA tree change (new value, new window, disappeared
@@ -539,11 +540,18 @@ Two click addressing modes, both gated by `pid`:
 ### Snapshot-bound element mode (preferred)
 
 ```json
+{ "pid": 6004, "window_id": 459672, "element_index": 22 }
+```
+
+or the snapshot-exact equivalent:
+
+```json
 { "pid": 6004, "element_token": "s0000002a:22" }
 ```
 
-Looks up the exact cached UIA element from the named snapshot,
-fires `IUIAutomationInvokePattern::Invoke()` on it directly.
+Looks up the cached UIA element at that row of the current read (or the exact
+row of the named snapshot), then fires `IUIAutomationInvokePattern::Invoke()`
+on it directly.
 
 Properties:
 

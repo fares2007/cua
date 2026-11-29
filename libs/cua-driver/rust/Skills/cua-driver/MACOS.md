@@ -224,8 +224,8 @@ the surfaces that warrant it.
 Rule of thumb:
 
 - **element ax action** (default): the element lookup before a click
-  AND the first verify after it; you address by the `[N]` row's `element_token`
-  and read the tree diff.
+  AND the first verify after it; you address by the `[N]` row's `element_index`
+  (with the same window) or exact `element_token`, and read the tree diff.
 - **element px action**: when the tree is unreadable / `suspected_noop`
   / `degraded` / disagrees with the pixels, or for pure visual
   inspection (reading a chart). You address by `x,y` off the screenshot

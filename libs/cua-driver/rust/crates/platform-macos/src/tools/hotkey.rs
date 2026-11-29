@@ -92,6 +92,7 @@ fn def() -> &'static ToolDef {
                     "description": "Target window. Required for delivery_mode:\"foreground\" (the NSMenu activation needs a window). Does NOT itself raise the window — raising is gated on delivery_mode."
                 },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "element_index": cua_driver_core::tool_schema::element_index_schema(),
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "Use desktop with no pid/window_id to send the chord to the frontmost application." },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema()
             },
@@ -327,7 +328,7 @@ impl Tool for HotkeyTool {
         let py = args.get("y").and_then(|value| value.as_f64());
         if px.is_some() && py.is_some() && element_index.is_some() {
             return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to hotkey, not both.",
+                "Pass either element_index/element_token (ax) or x,y (px) to hotkey, not both.",
             );
         }
 

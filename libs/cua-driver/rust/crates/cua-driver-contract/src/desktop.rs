@@ -334,7 +334,7 @@ fn hotkey() -> ToolContract {
     contract::<HotkeyInput, ActionResult>(
         "hotkey",
         "Press a key chord in the foreground desktop application.",
-        &["input.keyboard.hotkey"],
+        &["input.keyboard.hotkey", "accessibility.element_tokens"],
         ToolAnnotations {
             read_only: false,
             destructive: true,

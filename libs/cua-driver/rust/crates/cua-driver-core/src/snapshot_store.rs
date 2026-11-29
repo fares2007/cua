@@ -364,6 +364,155 @@ fn row_refusal<S: SnapshotPayload>(
     error
 }
 
+/// The exact read that repairs element-index addressing. `window_id` is
+/// included whenever the call or the snapshot behind the refusal names one.
+fn read_window_next_call(
+    pid: i32,
+    window_id: Option<u64>,
+    args: &serde_json::Value,
+) -> serde_json::Value {
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("pid".into(), pid.into());
+    if let Some(window_id) = window_id {
+        arguments.insert("window_id".into(), window_id.into());
+    }
+    if let Some(session) = args.get("session").and_then(serde_json::Value::as_str) {
+        arguments.insert("session".into(), session.into());
+    }
+    serde_json::json!({
+        "tool": "get_window_state",
+        "arguments": serde_json::Value::Object(arguments),
+    })
+}
+
+fn invalid_element_index_argument(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(serde_json::json!({
+        "status": "refused",
+        "refusal": { "code": "invalid_arguments", "message": message },
+        "code": "invalid_arguments",
+    }))
+}
+
+/// Read the optional integer row form. `None` means the argument is absent or
+/// null; every other value must be a non-negative integer that fits a row index.
+fn element_index_arg(args: &serde_json::Value) -> Option<Result<usize, ToolResult>> {
+    let value = args.get("element_index")?;
+    if value.is_null() {
+        return None;
+    }
+    let parsed = value
+        .as_u64()
+        .and_then(|row| usize::try_from(row).ok())
+        .ok_or_else(|| {
+            invalid_element_index_argument(format!(
+                "element_index must be a non-negative integer row number from \
+                 get_window_state, got {value}. Minimal valid example: \
+                 {{\"pid\":1,\"window_id\":2,\"element_index\":11}}"
+            ))
+        });
+    Some(parsed)
+}
+
+fn element_index_reason<S>(miss: &RowMiss<'_, S>) -> &'static str {
+    match miss {
+        RowMiss::Reread(_) | RowMiss::Replaced(_) => "stale_element_index",
+        RowMiss::NotRead(_) => "snapshot_missing",
+        RowMiss::NoSnapshot => "no_current_snapshot",
+        RowMiss::Ambiguous => "ambiguous_window",
+    }
+}
+
+/// The refusal for an `element_index` that cannot name exactly one current row.
+/// Unlike a full token, the integer carries no snapshot id, so a re-read must
+/// retire it rather than re-point it at whatever element now has that row.
+fn element_index_row_refusal<S: SnapshotPayload>(
+    pid: i32,
+    row: usize,
+    miss: RowMiss<'_, S>,
+    args: &serde_json::Value,
+) -> ToolResult {
+    let reason = element_index_reason(&miss);
+    let snapshot_window = miss.snapshot().map(|snapshot| snapshot.window_id);
+    let window =
+        snapshot_window.or_else(|| args.get("window_id").and_then(serde_json::Value::as_u64));
+    let next_call = window.map(|window| read_window_next_call(pid, Some(window), args));
+    let message = match (&miss, window) {
+        (RowMiss::Reread(_) | RowMiss::Replaced(_), Some(window)) => format!(
+            "element_index {row} is stale: it named row [{row}] only in the get_window_state \
+             read that printed it for window {window}, and that window has been read again since. \
+             The row was not reused because it may now name a different element. Call \
+             get_window_state for pid {pid}, window_id {window}, then pass that read's full \
+             element_token (an integer row cannot say which read it came from)."
+        ),
+        (RowMiss::NotRead(_), Some(window)) => format!(
+            "element_index {row} has no read behind it in this session: window {window} was \
+             read by another session, or not by this one. Call get_window_state for pid {pid}, \
+             window_id {window}, then use a row that read prints."
+        ),
+        (RowMiss::Ambiguous, _) => format!(
+            "element_index {row} is ambiguous because pid {pid} has more than one current \
+             window snapshot. Pass window_id with element_index so the row names one window's \
+             current read."
+        ),
+        (_, Some(window)) => format!(
+            "element_index {row} has no current snapshot for pid {pid}, window_id {window}. \
+             Call get_window_state for that window, then use a row the read prints."
+        ),
+        _ => format!(
+            "element_index {row} has no current snapshot for pid {pid}. Call get_window_state \
+             for the target window, then use a row the read prints."
+        ),
+    };
+    let mut error = ToolResult::error(message.clone()).with_structured(serde_json::json!({
+        "status": "refused",
+        "refusal": { "code": "invalid_element_index", "message": message },
+        "code": "invalid_element_index",
+        "reason": reason,
+        "pid": pid,
+        "window_id": window,
+        "element_index": row,
+    }));
+    if let (Some(next_call), Some(structured)) = (next_call, error.structured_content.as_mut()) {
+        structured["next_call"] = next_call;
+    }
+    if let (Some(snapshot), Some(structured)) = (miss.snapshot(), error.structured_content.as_mut())
+    {
+        structured["current_snapshot"] = format_snapshot_id(snapshot.id).into();
+    }
+    error
+}
+
+fn element_index_out_of_range_refusal<S: SnapshotPayload>(
+    pid: i32,
+    snapshot: &Snapshot<S>,
+    row: usize,
+    args: &serde_json::Value,
+) -> ToolResult {
+    let snapshot_id = format_snapshot_id(snapshot.id);
+    let rows = match snapshot.payload.len() {
+        0 => "no rows".to_owned(),
+        n => format!("rows [0] to [{}] only", n - 1),
+    };
+    let message = format!(
+        "element_index {row} is out of range: snapshot {snapshot_id} has {rows} \
+         ({} element(s)). Row numbers belong to one read. Call get_window_state for \
+         pid {pid}, window_id {} and use a row the new tree prints.",
+        snapshot.payload.len(),
+        snapshot.window_id
+    );
+    ToolResult::error(message.clone()).with_structured(serde_json::json!({
+        "status": "refused",
+        "refusal": { "code": "invalid_element_index", "message": message },
+        "code": "invalid_element_index",
+        "reason": "element_index_out_of_range",
+        "pid": pid,
+        "window_id": snapshot.window_id,
+        "element_index": row,
+        "current_snapshot": snapshot_id,
+        "next_call": read_window_next_call(pid, Some(snapshot.window_id), args),
+    }))
+}
+
 fn invalid_token_refusal<S>(token: &str, lane: &[&Snapshot<S>]) -> ToolResult {
     let example = lane.last().map_or_else(
         || "s0000002a:11".to_owned(),
@@ -969,12 +1118,30 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         pid: i32,
         args: &serde_json::Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        let Some(token) = args
-            .get("element_token")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return Ok(ResolvedElement::None);
+        let index_row = match element_index_arg(args) {
+            Some(Ok(row)) => Some(row),
+            Some(Err(error)) => return Err(error),
+            None => None,
         };
+        let token = args
+            .get("element_token")
+            .and_then(serde_json::Value::as_str);
+        if index_row.is_some()
+            && args
+                .get("element_token")
+                .is_some_and(|value| !value.is_null())
+        {
+            return Err(invalid_element_index_argument(
+                "Pass either element_index or element_token, not both: both are element \
+                 targets. Use element_index for the row printed by this session's current \
+                 get_window_state read, or element_token for an exact snapshot row. Minimal \
+                 valid example: {\"pid\":1,\"window_id\":2,\"element_index\":11}"
+                    .into(),
+            ));
+        }
+        if index_row.is_none() && token.is_none() {
+            return Ok(ResolvedElement::None);
+        }
         let window_arg = args["window_id"].as_u64();
         let session = args.get("_session_id").and_then(serde_json::Value::as_str);
         let inner = self.inner.lock().unwrap();
@@ -983,46 +1150,63 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             own if own.is_empty() => inner.lane(pid).iter().collect(),
             own => own,
         };
-        let (snapshot, element_index) = match parse_token(token) {
-            // A full token names its snapshot by id, whichever session read it.
-            Some((snapshot_id, element_index)) => {
-                let Some(snapshot) = inner
-                    .lane(pid)
-                    .iter()
-                    .find(|snapshot| snapshot.id == snapshot_id)
-                else {
-                    return Err(stale_token_refusal(
-                        pid,
-                        &inner.current_snapshots(pid, session),
-                    ));
-                };
-                (snapshot, element_index)
+        let (snapshot, element_index, integer_row_form) = if let Some(row) = index_row {
+            match row_snapshot(pid, inner.lane(pid), &inner.reads, session, window_arg) {
+                Ok(snapshot) => (snapshot, row, true),
+                Err(miss) => return Err(element_index_row_refusal(pid, row, miss, args)),
             }
-            // A bare row number ("11") is the `[11]` of a markdown read. It
-            // carries no snapshot id, so it names a read only while that read
-            // is still the window's only one; a re-read retires the tree the
-            // number came from and the number is refused rather than re-pointed
-            // at whatever row [11] now holds.
-            None => match token.trim().parse::<usize>() {
-                Ok(row) => {
-                    match row_snapshot(pid, inner.lane(pid), &inner.reads, session, window_arg) {
-                        Ok(snapshot) => (snapshot, row),
-                        Err(miss) => return Err(row_refusal(pid, row, &lane, miss)),
-                    }
+        } else {
+            let token = token.expect("token presence checked above");
+            match parse_token(token) {
+                // A full token names its snapshot by id, whichever session read it.
+                Some((snapshot_id, element_index)) => {
+                    let Some(snapshot) = inner
+                        .lane(pid)
+                        .iter()
+                        .find(|snapshot| snapshot.id == snapshot_id)
+                    else {
+                        return Err(stale_token_refusal(
+                            pid,
+                            &inner.current_snapshots(pid, session),
+                        ));
+                    };
+                    (snapshot, element_index, false)
                 }
-                Err(_) => return Err(invalid_token_refusal(token, &lane)),
-            },
+                // A bare row number ("11") is the `[11]` of a markdown read. It
+                // carries no snapshot id, so it names a read only while that read
+                // is still the window's only one; a re-read retires the tree the
+                // number came from and the number is refused rather than re-pointed
+                // at whatever row [11] now holds.
+                None => match token.trim().parse::<usize>() {
+                    Ok(row) => {
+                        match row_snapshot(pid, inner.lane(pid), &inner.reads, session, window_arg)
+                        {
+                            Ok(snapshot) => (snapshot, row, false),
+                            Err(miss) => return Err(row_refusal(pid, row, &lane, miss)),
+                        }
+                    }
+                    Err(_) => return Err(invalid_token_refusal(token, &lane)),
+                },
+            }
         };
         if window_arg.is_some_and(|window_id| window_id != snapshot.window_id) {
+            let target = if integer_row_form {
+                "element_index"
+            } else {
+                "element_token"
+            };
             return Err(refusal(
                 "conflicting_element_target",
-                "element_token conflicts with window_id".into(),
+                format!("{target} conflicts with window_id"),
             ));
         }
-        let element = snapshot
-            .payload
-            .retain(element_index)
-            .ok_or_else(|| out_of_range_refusal(snapshot, element_index))?;
+        let element = snapshot.payload.retain(element_index).ok_or_else(|| {
+            if integer_row_form {
+                element_index_out_of_range_refusal(pid, snapshot, element_index, args)
+            } else {
+                out_of_range_refusal(snapshot, element_index)
+            }
+        })?;
         Ok(ResolvedElement::Element {
             window_id: snapshot.window_id,
             element_index,
@@ -1727,6 +1911,108 @@ mod tests {
             .unwrap_err();
         let text = crate::snapshot_test_support::text(&refused);
         assert!(text.contains("use <snapshot_id>:<row>"), "{text}");
+    }
+
+    #[test]
+    fn element_index_resolves_against_the_named_windows_current_snapshot() {
+        let cache = SnapshotStore::new();
+        cache.publish(10, 20, Payload(vec![100, 101, 102]));
+        cache.publish(10, 21, Payload(vec![200, 201]));
+
+        let row = serde_json::json!({ "element_index": 2, "window_id": 20 });
+        assert!(matches!(
+            cache.resolve(10, &row).unwrap(),
+            ResolvedElement::Element {
+                window_id: 20,
+                element_index: 2,
+                element: 102
+            }
+        ));
+    }
+
+    #[test]
+    fn element_index_conflicts_with_element_token_and_must_be_an_integer() {
+        let cache = SnapshotStore::new();
+        let id = cache.publish(10, 20, Payload(vec![100]));
+        let both = serde_json::json!({
+            "element_index": 0,
+            "element_token": token_for(id, 0),
+            "window_id": 20,
+        });
+        let refused = cache.resolve(10, &both).unwrap_err();
+        assert_eq!(
+            refused.structured_content.unwrap()["code"],
+            "invalid_arguments"
+        );
+
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("1"),
+        ] {
+            let refused = cache
+                .resolve(
+                    10,
+                    &serde_json::json!({ "element_index": bad, "window_id": 20 }),
+                )
+                .unwrap_err();
+            assert_eq!(
+                refused.structured_content.unwrap()["code"],
+                "invalid_arguments"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stale_element_index_is_refused_with_a_read_next_call() {
+        let cache = SnapshotStore::new();
+        cache.publish(10, 100, Payload(vec![10, 20, 30]));
+        cache.publish(10, 100, Payload(vec![99, 88, 77]));
+
+        let refused = cache
+            .resolve(
+                10,
+                &serde_json::json!({"pid": 10, "window_id": 100, "element_index": 1}),
+            )
+            .expect_err("a re-read must retire element_index rows");
+        let text = crate::snapshot_test_support::text(&refused);
+        assert!(text.contains("element_index 1 is stale"), "{text}");
+        assert!(text.contains("may now name a different element"), "{text}");
+        assert!(text.contains("get_window_state"), "{text}");
+        let structured = refused.structured_content.unwrap();
+        assert_eq!(structured["refusal"]["code"], "invalid_element_index");
+        assert_eq!(structured["reason"], "stale_element_index");
+        assert_eq!(structured["window_id"], 100);
+        assert_eq!(structured["next_call"]["tool"], "get_window_state");
+        assert_eq!(structured["next_call"]["arguments"]["pid"], 10);
+        assert_eq!(structured["next_call"]["arguments"]["window_id"], 100);
+    }
+
+    #[test]
+    fn a_missing_or_out_of_range_element_index_is_refused_before_action() {
+        let cache = SnapshotStore::new();
+        let missing = cache
+            .resolve(
+                10,
+                &serde_json::json!({"pid": 10, "window_id": 100, "element_index": 1}),
+            )
+            .expect_err("no snapshot");
+        let structured = missing.structured_content.unwrap();
+        assert_eq!(structured["code"], "invalid_element_index");
+        assert_eq!(structured["reason"], "no_current_snapshot");
+        assert_eq!(structured["next_call"]["tool"], "get_window_state");
+
+        cache.publish(10, 100, Payload(vec![10, 20]));
+        let out = cache
+            .resolve(
+                10,
+                &serde_json::json!({"pid": 10, "window_id": 100, "element_index": 2}),
+            )
+            .expect_err("row outside the read");
+        let structured = out.structured_content.unwrap();
+        assert_eq!(structured["code"], "invalid_element_index");
+        assert_eq!(structured["reason"], "element_index_out_of_range");
+        assert_eq!(structured["next_call"]["arguments"]["window_id"], 100);
     }
 
     /// R3. A bare row number carries no snapshot id, so it names a read only

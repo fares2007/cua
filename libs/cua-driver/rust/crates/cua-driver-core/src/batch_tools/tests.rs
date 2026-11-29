@@ -93,6 +93,7 @@ impl Harness {
                             "fail_message": {"type": "string"},
                             "fail_structured": {"type": "object"},
                             "element_token": {"type": "string"},
+                            "element_index": {"type": "integer", "minimum": 0},
                             "value": {"type": "string"},
                             "key": {"type": "string"},
                             "keys": {"type": "array", "items": {"type": "string"}, "minItems": 2},
@@ -409,6 +410,17 @@ async fn observation_inherits_the_window_and_stays_bounded() {
         2,
         "exactly one read per batch"
     );
+}
+
+#[tokio::test]
+async fn element_index_steps_pass_validation_and_reach_the_action() {
+    let harness = Harness::new();
+    harness
+        .run(json!({"steps": [
+            {"tool": "click", "args": {"pid": 42, "window_id": 7, "element_index": 11}},
+        ]}))
+        .await;
+    assert_eq!(harness.last("click")["element_index"], 11);
 }
 
 // The paused clock moves only when the batch sleeps, so a slow runner cannot

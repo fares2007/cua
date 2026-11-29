@@ -486,6 +486,7 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
     } else {
         "arguments"
     };
+    let correction = crate::tool_args::did_you_mean_suffix(&def.name, &unknown, &accepted);
     let hint = if name_targeted {
         format!(
             ". To target by role/name/app/window, send the same arguments as one run_steps \
@@ -496,7 +497,7 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
         String::new()
     };
     Some(format!(
-        "{noun} {}; accepted: {}{hint}",
+        "{noun} {}; accepted: {}{correction}{hint}",
         unknown.join(", "),
         accepted.join(", ")
     ))
@@ -8638,6 +8639,7 @@ mod capability_tests {
             "type_text",
             "type_text_chars",
             "press_key",
+            "hotkey",
             "set_value",
             // get_window_state emits the tokens — same capability
             // claim, from the other side of the contract.
@@ -9323,5 +9325,34 @@ mod argument_shape_tests {
             detail.starts_with("argument height; accepted: "),
             "{detail}"
         );
+    }
+
+    #[test]
+    fn an_unknown_element_argument_names_the_closest_valid_form_and_an_example() {
+        let def = ToolDef {
+            name: "click".into(),
+            description: "test input".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pid": {"type": "integer"},
+                    "window_id": {"type": "integer"},
+                    "element_index": crate::tool_schema::element_index_schema(),
+                    "element_token": crate::tool_schema::element_token_schema(),
+                    "x": {"type": "number"},
+                    "y": {"type": "number"}
+                },
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        };
+        let detail = unknown_argument(&def, &json!({"element_inde": 11})).unwrap();
+        assert!(detail.contains("did you mean element_index?"), "{detail}");
+        assert!(detail.contains("\"element_index\":11"), "{detail}");
+        assert!(detail.contains("\"pid\":1"), "{detail}");
+        assert!(detail.contains("\"window_id\":2"), "{detail}");
     }
 }

@@ -26,10 +26,10 @@ fn fetch_tools_list() -> Option<serde_json::Value> {
     Some(driver.recv())
 }
 
-/// Every element-addressed tool advertises both safe target forms: an opaque
-/// token, or an integer paired with its snapshot id.
+/// Every element-addressed tool advertises both target forms: an opaque
+/// snapshot-bound token, or the integer row number printed by the current read.
 #[test]
-fn token_accepting_tools_advertise_element_token_in_schema_and_capabilities() {
+fn element_targeting_tools_advertise_token_and_index_in_schema_and_capabilities() {
     let resp = match fetch_tools_list() {
         Some(r) => r,
         None => return,
@@ -48,6 +48,7 @@ fn token_accepting_tools_advertise_element_token_in_schema_and_capabilities() {
         "scroll",
         "type_text",
         "press_key",
+        "hotkey",
         "set_value",
     ];
 
@@ -72,9 +73,25 @@ fn token_accepting_tools_advertise_element_token_in_schema_and_capabilities() {
             Some("string"),
             "{tool_name} element_token must be type:string"
         );
+        let index = props.get("element_index").unwrap_or_else(|| {
+            panic!(
+                "{tool_name} must advertise an `element_index` input field — \
+                 missing from schema properties: {props:?}"
+            )
+        });
+        assert_eq!(
+            index["type"].as_str(),
+            Some("integer"),
+            "{tool_name} element_index must be type:integer"
+        );
+        assert_eq!(
+            index["minimum"].as_u64(),
+            Some(0),
+            "{tool_name} element_index must be non-negative"
+        );
         assert!(
-            !props.contains_key("element_index") && !props.contains_key("snapshot_id"),
-            "{tool_name} must accept only element_token as an element target"
+            !props.contains_key("snapshot_id"),
+            "{tool_name} must not expose a separate mutable snapshot_id target"
         );
 
         // (b) capabilities array includes `accessibility.element_tokens`.

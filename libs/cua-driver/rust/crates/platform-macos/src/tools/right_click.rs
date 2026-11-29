@@ -32,14 +32,14 @@ fn def() -> &'static ToolDef {
         name: "right_click".into(),
         description:
             "Right-click against a target pid. Two addressing modes:\n\n\
-             - `element_token` (from the last `get_window_state` snapshot) — \
+             - `element_index`/`element_token` (from the current `get_window_state` snapshot) — \
                performs `AXShowMenu` on the cached element. Pure AX RPC, works on backgrounded / \
                hidden windows, no cursor move or focus steal. Requires a prior \
                `get_window_state(pid, window_id)` in this turn.\n\n\
              - `x`, `y` — synthesizes `rightMouseDown` / `rightMouseUp` CGEvent pair posted \
                to the pid. Driver converts image-pixel → screen-point internally. \
                `modifier` forces the CGEvent path (AX actions don't propagate modifier keys).\n\n\
-             Exactly one of `element_token` or (`x` AND `y`) must be provided. `pid` is \
+             Exactly one element target (`element_index` or `element_token`) or (`x` AND `y`) must be provided. `pid` is \
              required with `x`, `y`; an `element_token` carries its own pid."
             .into(),
         input_schema: serde_json::json!({
@@ -49,6 +49,7 @@ fn def() -> &'static ToolDef {
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "pid": { "type": "integer", "description": "Target process ID. Optional with element_token (the token carries the pid)." },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "element_index": cua_driver_core::tool_schema::element_index_schema(),
                 "window_id": {
                     "type": "integer",
                     "description": "CGWindowID. Omit when element_token is supplied (the token carries it)."
@@ -116,11 +117,11 @@ impl Tool for RightClickTool {
             return ToolResult::error("Provide both x and y together, not just one.");
         }
         if element_index.is_some() && has_xy {
-            return ToolResult::error("Provide either element_token or (x, y), not both.");
+            return ToolResult::error("Provide either an element target (element_index or element_token) or (x, y), not both.");
         }
         if element_index.is_none() && !has_xy {
             return ToolResult::error(
-                "Provide element_token or (x, y) to address the right-click target.",
+                "Provide element_index or element_token, or (x, y), to address the right-click target.",
             );
         }
 

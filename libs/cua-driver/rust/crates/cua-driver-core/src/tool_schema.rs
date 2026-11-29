@@ -102,6 +102,19 @@ pub fn element_token_schema() -> Value {
     })
 }
 
+/// `element_index` — the row number printed as `[N]` by get_window_state.
+pub fn element_index_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Row number `[N]` from this session's current get_window_state read \
+            of the target window. Pass it with pid (and window_id when the process has more \
+            than one window). It is the convenience form of element_token `<snapshot_id>:N` \
+            for immediate use. A re-read retires row numbers because the integer cannot say \
+            which read it came from; after one, use the new read's full element_token."
+    })
+}
+
 /// Default and bounds for the per-call accessibility-walk budget
 /// (`timeout_ms`), the same on every platform.
 pub const TIMEOUT_MS_DEFAULT: u64 = 1000;
@@ -181,6 +194,7 @@ fn shared_param_canonical(name: &str) -> Option<Value> {
         "button" => button_schema(),
         "scope" => scope_schema(),
         "element_token" => element_token_schema(),
+        "element_index" => element_index_schema(),
         "capture_mode" => crate::capture_mode::capture_mode_schema(),
         "timeout_ms" => timeout_ms_schema(),
         _ => return None,

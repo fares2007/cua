@@ -266,6 +266,7 @@ fn def() -> &'static ToolDef {
                 },
                 "window_id": { "type": "integer", "description": "Target window; required for foreground. Does not raise by itself." },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "element_index": cua_driver_core::tool_schema::element_index_schema(),
                 "x": { "type": "number", "description": "Screenshot-pixel X: pixel-click to focus, then send the key. With y, no element_token." },
                 "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id sends to the frontmost app." },
@@ -368,7 +369,7 @@ impl Tool for PressKeyTool {
         let py = args.get("y").and_then(|v| v.as_f64());
         if px.is_some() && py.is_some() && element_index.is_some() {
             return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to press_key, not both.",
+                "Pass either element_index/element_token (ax) or x,y (px) to press_key, not both.",
             );
         }
 

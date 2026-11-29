@@ -34,6 +34,183 @@ use serde_json::{json, Value};
 
 use crate::protocol::ToolResult;
 
+fn edit_distance(left: &str, right: &str) -> usize {
+    let mut previous: Vec<usize> = (0..=right.chars().count()).collect();
+    for (left_index, left_char) in left.chars().enumerate() {
+        let mut current = vec![left_index + 1];
+        for (right_index, right_char) in right.chars().enumerate() {
+            let substitution = previous[right_index] + usize::from(left_char != right_char);
+            current.push(
+                substitution
+                    .min(previous[right_index + 1] + 1)
+                    .min(current[right_index] + 1),
+            );
+        }
+        previous = current;
+    }
+    previous[right.chars().count()]
+}
+
+/// The closest accepted spelling for one unknown argument. The threshold is
+/// deliberately conservative: near misses are corrected, unrelated words are
+/// left as a plain accepted-list error.
+pub(crate) fn closest_argument<'a>(unknown: &str, accepted: &[&'a str]) -> Option<&'a str> {
+    let unknown = unknown.trim().to_ascii_lowercase();
+    if unknown.is_empty() {
+        return None;
+    }
+    // Names agents reach for because they describe the intent rather than the
+    // contract field. These are semantic neighbours, not spelling neighbours.
+    let semantic = match unknown.as_str() {
+        "text_contains" | "contains_text" | "value_contains" | "text_equals" => {
+            Some("value_equals")
+        }
+        "element_index" => Some("element_token"),
+        "element_token" => Some("element_index"),
+        _ => None,
+    };
+    if let Some(candidate) = semantic.and_then(|wanted| {
+        accepted
+            .iter()
+            .copied()
+            .find(|candidate| *candidate == wanted)
+    }) {
+        return Some(candidate);
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for candidate in accepted {
+        let candidate_lower = candidate.to_ascii_lowercase();
+        let distance = edit_distance(&unknown, &candidate_lower);
+        let longest = unknown.len().max(candidate_lower.len());
+        // Allow one edit in short names and up to roughly two-fifths of a long
+        // name. That catches transposed/doubled letters without mapping a
+        // unrelated argument onto a valid one.
+        let close = distance <= 2 || distance * 5 <= longest * 2;
+        if close && best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((candidate, distance));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+fn example_value(argument: &str) -> Value {
+    match argument {
+        "element_index" => json!(11),
+        "element_token" => json!("s0000002a:11"),
+        "pid" => json!(1),
+        "window_id" => json!(2),
+        "text" | "value" => json!("example"),
+        "key" => json!("return"),
+        "keys" => json!(["ctrl", "c"]),
+        "direction" => json!("down"),
+        "x" | "y" => json!(10),
+        _ => json!("example"),
+    }
+}
+
+/// A compact call shape that is valid for the named tool and uses the
+/// suggested argument. It is text rather than a structured object because it
+/// appears inside one already compact refusal sentence.
+pub(crate) fn minimal_example(tool_name: &str, argument: &str) -> String {
+    if tool_name == "verify_state" {
+        let element = match argument {
+            "value_equals" => json!({
+                "selector": {"role": "Edit"},
+                "value_equals": "expected text"
+            }),
+            "label_contains" => json!({
+                "selector": {"role": "Button", "label_contains": "Save"},
+                "exists": true
+            }),
+            "exists" | "enabled" | "selected" => json!({
+                "selector": {"role": "Button", "label_contains": "Save"},
+                argument: true
+            }),
+            _ => json!({
+                "selector": {"role": "Button", "label_contains": "Save"},
+                "exists": true
+            }),
+        };
+        return json!({
+            "pid": 1,
+            "window_id": 2,
+            "expect": [{"element": element}]
+        })
+        .to_string();
+    }
+    let mut example = serde_json::Map::new();
+    example.insert("pid".into(), json!(1));
+    example.insert("window_id".into(), json!(2));
+    match tool_name {
+        "type_text" | "type_text_chars" => {
+            example.insert("text".into(), json!("example"));
+        }
+        "press_key" => {
+            example.insert("key".into(), json!("return"));
+        }
+        "hotkey" => {
+            example.insert("keys".into(), json!(["ctrl", "c"]));
+        }
+        "scroll" => {
+            example.insert("direction".into(), json!("down"));
+        }
+        "set_value" => {
+            example.insert("value".into(), json!("example"));
+        }
+        _ => {}
+    }
+    example.insert(argument.into(), example_value(argument));
+    Value::Object(example).to_string()
+}
+
+/// `; did you mean …?` text for one or more closed-schema unknown names.
+pub(crate) fn did_you_mean_suffix(tool_name: &str, unknown: &[&str], accepted: &[&str]) -> String {
+    let hints = unknown
+        .iter()
+        .filter_map(|name| {
+            closest_argument(name, accepted).map(|candidate| {
+                format!(
+                    "did you mean {candidate}? minimal valid example: {}",
+                    minimal_example(tool_name, candidate)
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", hints.join("; "))
+    }
+}
+
+fn quoted_unknown_field(detail: &str) -> Option<(&str, Vec<&str>)> {
+    if !detail.starts_with("unknown field `") {
+        return None;
+    }
+    let parts: Vec<&str> = detail.split('`').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let unknown = parts[1];
+    let candidates = parts.iter().skip(3).step_by(2).copied().collect::<Vec<_>>();
+    Some((unknown, candidates))
+}
+
+/// Append a correction to serde's nested `unknown field` detail when the
+/// mistaken name is recognisably close to a contract field.
+pub(crate) fn hinted_typed_error_detail(tool_name: &str, detail: &str) -> String {
+    let Some((unknown, candidates)) = quoted_unknown_field(detail) else {
+        return detail.to_owned();
+    };
+    let Some(candidate) = closest_argument(unknown, &candidates) else {
+        return detail.to_owned();
+    };
+    format!(
+        "{detail}; did you mean {candidate}? minimal valid example: {}",
+        minimal_example(tool_name, candidate)
+    )
+}
+
 /// Deserialize one transport-free Rust input type from MCP arguments.
 ///
 /// Published SDK tools use this before invoking platform behavior, so the
@@ -47,11 +224,12 @@ pub fn parse_typed_input<T: DeserializeOwned>(
     // transport metadata out of the transport-free contract types as well.
     sanitize_reserved_args(&mut args);
     serde_json::from_value(args).map_err(|error| {
-        ToolResult::error(format!("{tool_name}: invalid arguments: {error}")).with_structured(
+        let detail = hinted_typed_error_detail(tool_name, &error.to_string());
+        ToolResult::error(format!("{tool_name}: invalid arguments: {detail}")).with_structured(
             json!({
                 "code": "invalid_arguments",
                 "tool": tool_name,
-                "detail": error.to_string(),
+                "detail": detail,
             }),
         )
     })
@@ -269,7 +447,9 @@ mod session_key_tests {
 #[cfg(test)]
 mod reserved_args_tests {
     use super::{parse_legacy_click_input, parse_typed_input, sanitize_reserved_args};
-    use cua_driver_contract::{ClickButton, GetScreenSizeInput, SetWindowFrameInput};
+    use cua_driver_contract::{
+        ClickButton, GetScreenSizeInput, SetWindowFrameInput, VerifyStateInput,
+    };
     use serde_json::json;
 
     #[test]
@@ -311,6 +491,35 @@ mod reserved_args_tests {
             crate::protocol::Content::Text { text, .. }
                 if text.contains("unknown field `pid`")
         ));
+    }
+
+    #[test]
+    fn a_nested_unknown_field_names_the_closest_predicate_and_a_valid_example() {
+        let error = parse_typed_input::<VerifyStateInput>(
+            "verify_state",
+            json!({
+                "pid": 1,
+                "window_id": 2,
+                "expect": [{"element": {"selector": {"role": "Edit"}, "text_contains": "hello"}}]
+            }),
+        )
+        .expect_err("text_contains is not a verify_state predicate");
+        let text = match &error.content[0] {
+            crate::protocol::Content::Text { text, .. } => text,
+            _ => panic!("text refusal"),
+        };
+        assert!(text.contains("did you mean value_equals?"), "{text}");
+        assert!(
+            text.contains("\"value_equals\":\"expected text\""),
+            "{text}"
+        );
+        assert!(
+            error.structured_content.as_ref().unwrap()["detail"]
+                .as_str()
+                .unwrap()
+                .contains("minimal valid example"),
+            "{error:?}"
+        );
     }
 
     #[test]

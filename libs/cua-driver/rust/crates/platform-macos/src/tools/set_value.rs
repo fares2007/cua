@@ -65,6 +65,7 @@ fn def() -> &'static ToolDef {
                     "description": "Window ID. Omit with element_token."
                 },
                 "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                "element_index": cua_driver_core::tool_schema::element_index_schema(),
                 "value": {
                     "type": "string",
                     "description": "New value, coerced to the element's type."

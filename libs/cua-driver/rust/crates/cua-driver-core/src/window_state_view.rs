@@ -471,11 +471,11 @@ pub fn apply(
                     body = md.clone();
                 }
             }
-            if let (TreeFormat::Markdown, Some(sid)) = (opts.tree_format, &snapshot_id) {
-                let truncated = structured.get("truncated").and_then(Value::as_bool) == Some(true);
-                header_extra.push_str(&token_hint(sid, &md, truncated));
-            }
         }
+    }
+    if let Some(sid) = &snapshot_id {
+        let truncated = structured.get("truncated").and_then(Value::as_bool) == Some(true);
+        header_extra.push_str(&token_hint(sid, &md, truncated, ctx));
     }
     structured["tree_format"] = json!(opts.tree_format.as_str());
 
@@ -560,16 +560,20 @@ fn drop_walk_diagnostics(opts: &ViewOptions, structured: &mut Value) {
 pub const SINCE_LATEST: &str = "latest";
 
 /// The header line telling the caller how to address rows, with this read's
-/// real snapshot id and, for a truncated read, where its rows end.
-fn token_hint(snapshot_id: &str, md: &str, truncated: bool) -> String {
+/// real snapshot id, one copyable call, and for a truncated read where its rows end.
+fn token_hint(snapshot_id: &str, md: &str, truncated: bool, ctx: &ViewContext<'_>) -> String {
     let rows = parse_rows(md);
-    let example = rows
+    let Some(example) = rows
         .iter()
         .filter_map(|row| row.index)
         .find(|index| *index > 0)
-        .unwrap_or(0);
+    else {
+        return String::new();
+    };
     let mut hint = format!(
-        "\nelement_token for row [N] = {snapshot_id}:N (row [{example}] is \"{snapshot_id}:{example}\")"
+        "\nelement_token for row [N] = {snapshot_id}:N; example: click({{\"pid\":{},\"window_id\":{},\"element_index\":{example}}})",
+        ctx.pid,
+        ctx.window_id
     );
     if truncated {
         if let Some(last) = rows.iter().filter_map(|row| row.index).max() {
@@ -1512,7 +1516,7 @@ mod tests {
             "window_id=7 pid=9 size=10x10 elements=4 snapshot_id=s000000a1 ui_tree_revision={revision}\n"
         )));
         assert!(text.contains("element_token for row [N] = s000000a1:N"));
-        assert!(text.contains("row [1] is \"s000000a1:1\""));
+        assert!(text.contains("example: click({\"pid\":9,\"window_id\":7001,\"element_index\":1})"));
         assert!(!text.contains("this read stops at row"));
         assert!(text.ends_with(OLD));
     }

@@ -359,8 +359,9 @@ raw background PX possible on a standard compositor.
   helper lists that window as the process's only window. Otherwise
   `get_window_state` marks the tree `degraded`
   (`accessibility_window_identity_unproven`) and omits element tokens. Treat
-  any returned element frames as unverified. Using a token invalidated by
-  that read returns `stale_element_token`. A token that
+  any returned element frames as unverified. Using an `element_index` or token
+  invalidated by that read returns `invalid_element_index` or
+  `stale_element_token`. A token that
   still resolves but whose window membership cannot be proved refuses with
   `window_scope_unproven` before any input, and a background pixel click
   returns `background_unavailable`. Read that exact window again after its

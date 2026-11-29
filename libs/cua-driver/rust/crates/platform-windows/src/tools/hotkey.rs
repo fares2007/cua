@@ -73,6 +73,7 @@ impl Tool for HotkeyTool {
                     "keys":{"type":"array","items":{"type":"string"},"minItems":2,
                         "description":"Modifier(s) and one non-modifier key, e.g. [\"ctrl\", \"c\"]."},
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
+                    "element_index": cua_driver_core::tool_schema::element_index_schema(),
                     "x":{"type":"number","description":"Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the combo (so e.g. Ctrl+V pastes into that field). Pass with y. Use for Chromium/Electron surfaces the background combo can't reach."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y (see x)."},
                     "window_id":{"type":"integer","description":"Explicit HWND when the pid owns multiple windows."},
@@ -225,7 +226,7 @@ impl Tool for HotkeyTool {
             if let (Some(cx), Some(cy)) = (px, py) {
                 if elem_idx.is_some() {
                     return ToolResult::error(
-                        "Pass either element_token (ax) or x,y (px) to hotkey, not both.",
+                        "Pass either element_index/element_token (ax) or x,y (px) to hotkey, not both.",
                     );
                 }
                 let from_zoom = args
