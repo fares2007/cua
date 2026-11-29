@@ -150,6 +150,40 @@ mod get_window_state_actions_tests {
         assert_eq!(redact_password_value(secret.clone(), Some(false)), secret);
         assert_eq!(redact_password_value(secret.clone(), None), secret);
     }
+
+    #[test]
+    fn skeleton_rows_keep_non_actionable_container_identity() {
+        let mut group = node(Vec::new());
+        group.element_index = None;
+        group.control_type = "Group".to_owned();
+        group.name = Some("Accounts".to_owned());
+        group.depth = 2;
+        let rows = skeleton_rows(&[group]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ordinal, 0);
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[0].role, "Group");
+        assert_eq!(rows[0].label.as_deref(), Some("Accounts"));
+        assert_eq!(rows[0].element_index, None);
+        assert_eq!(rows[0].line, "- Group \"Accounts\"");
+    }
+
+    #[test]
+    fn projected_observations_filter_rows_and_rebase_depth() {
+        let mut text = node(Vec::new());
+        text.element_index = None;
+        text.control_type = "Text".to_owned();
+        text.name = Some("Inside".to_owned());
+        text.depth = 4;
+        let mut outside = text.clone();
+        outside.name = Some("Outside".to_owned());
+        let nodes = vec![text, outside];
+        let included = std::collections::HashSet::from([0usize]);
+        let observations = build_projected_observations(&nodes, &included, &[4, 4], 2);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].label.as_deref(), Some("Inside"));
+        assert_eq!(observations[0].depth, 2);
+    }
 }
 
 // ── get_window_state ─────────────────────────────────────────────────────────
@@ -225,38 +259,95 @@ fn build_element_entry(
 /// The walk's display-only rows (static text, read-only values) as
 /// `observations`. They carry no `element_index` or `element_token` because
 /// no action can target them (#2958).
+fn build_observation(
+    n: &crate::uia::UiaNode,
+    rendered_depth: usize,
+) -> Option<cua_driver_contract::WindowObservation> {
+    if n.element_index.is_some() {
+        return None;
+    }
+    let value = n.value.clone().filter(|v| !v.is_empty());
+    let label = n
+        .name
+        .clone()
+        .or_else(|| n.value.clone())
+        .or_else(|| n.automation_id.clone())
+        .or_else(|| n.help_text.clone());
+    (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
+        role: n.control_type.clone(),
+        depth: rendered_depth as u32,
+        label,
+        value,
+        frame: n
+            .rect
+            .map(|(l, t, r, b)| cua_driver_contract::ElementFrame {
+                x: f64::from(l),
+                y: f64::from(t),
+                w: f64::from((r - l).max(0)),
+                h: f64::from((b - t).max(0)),
+            }),
+        parent_index: n.parent_element_index.map(|i| i as u64),
+        in_web_content: n.in_web_content.then_some(true),
+    })
+}
+
 fn build_observations(
     nodes: &[crate::uia::UiaNode],
 ) -> Vec<cua_driver_contract::WindowObservation> {
     nodes
         .iter()
-        .filter(|n| n.element_index.is_none())
-        .filter_map(|n| {
-            let value = n.value.clone().filter(|v| !v.is_empty());
-            let label = n
-                .name
-                .clone()
-                .or_else(|| n.value.clone())
-                .or_else(|| n.automation_id.clone())
-                .or_else(|| n.help_text.clone());
-            (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
-                role: n.control_type.clone(),
-                depth: n.depth as u32,
-                label,
-                value,
-                frame: n
-                    .rect
-                    .map(|(l, t, r, b)| cua_driver_contract::ElementFrame {
-                        x: f64::from(l),
-                        y: f64::from(t),
-                        w: f64::from((r - l).max(0)),
-                        h: f64::from((b - t).max(0)),
-                    }),
-                parent_index: n.parent_element_index.map(|i| i as u64),
-                in_web_content: n.in_web_content.then_some(true),
-            })
+        .filter_map(|node| build_observation(node, node.depth))
+        .collect()
+}
+
+fn build_projected_observations(
+    nodes: &[crate::uia::UiaNode],
+    included: &std::collections::HashSet<usize>,
+    normalized_depths: &[usize],
+    depth_offset: usize,
+) -> Vec<cua_driver_contract::WindowObservation> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(ordinal, _)| included.contains(ordinal))
+        .filter_map(|(ordinal, node)| {
+            let depth = normalized_depths
+                .get(ordinal)
+                .copied()
+                .unwrap_or(node.depth)
+                .saturating_sub(depth_offset);
+            build_observation(node, depth)
         })
         .collect()
+}
+
+/// Rows used by the progressive skeleton projection. Unlike actionable
+/// element indices, row ordinals are positions in this complete emitted walk;
+/// they let a drill target a structural container even when that container is
+/// not actionable and therefore has no element token.
+fn skeleton_rows(
+    nodes: &[crate::uia::UiaNode],
+) -> Vec<cua_driver_core::window_skeleton::SkeletonRow> {
+    let mut rows: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(
+            |(ordinal, node)| cua_driver_core::window_skeleton::SkeletonRow {
+                ordinal,
+                depth: node.depth,
+                line: crate::uia::format_node_line(node),
+                role: node.control_type.clone(),
+                label: node
+                    .name
+                    .clone()
+                    .or_else(|| node.automation_id.clone())
+                    .or_else(|| node.help_text.clone()),
+                element_index: node.element_index,
+            },
+        )
+        .collect();
+    cua_driver_core::window_skeleton::normalize_emitted_depths(&mut rows);
+    rows
 }
 
 pub struct GetWindowStateTool {
@@ -369,6 +460,9 @@ impl Tool for GetWindowStateTool {
                 "include_screenshot":{"type":"boolean","description":"Default true — returns a grounding screenshot alongside the tree. Set false to skip the grab and return tree only (the cheap path for re-indexing before an element ax action)."},
                 "screenshot_out_file":{"type":"string","description":"When set, write the PNG to this file path instead of embedding base64 in the response. The structured output will contain `screenshot_file_path` instead."},
                 "query":{"type":"string","description":"Optional case-insensitive substring; `a|b` matches either. Projects both tree_markdown and structured elements to matches plus ancestors while preserving original indices. Compare total_element_count with returned_element_count; elements_complete continues to describe the underlying unprojected walk. A query that matches nothing says `0 of N elements match`."},
+                "detail":{"type":"string","enum":["full","skeleton"],"description":"Response detail. `full` is the default. `skeleton` renders only the first skeleton_depth levels (default 3), annotating each cut container with children_count, descendant_count, and an opaque drill ref. Unlike max_depth this does not pretend the deeper tree was absent: counts make the elision explicit. Cannot be combined with query."},
+                "skeleton_depth":{"type":"integer","minimum":1,"maximum":10,"description":"Rendered depth for detail:skeleton or drill (default 3, maximum 10). This is a response projection, not a UIA walk bound; use max_depth to bound the walk itself."},
+                "drill":{"type":"string","description":"Opaque drill ref copied from a cut skeleton row, for example d42-1a2b3c4d. The driver re-identifies that row on a fresh full walk and returns only its subtree, re-based to depth zero. A drill ref is not an element_token and is never an action target; use the element_tokens returned by the drill. Cannot be combined with query."},
                 "max_elements":{"type":"integer","minimum":1,"description":"Cap on the total number of UIA nodes walked. Truncates depth-first; markdown and structured elements truncate together. Default 250, or the saved get_window_state.max_elements (5 000 with query or full_output:true); the response states when the tree was cut. Raise it to read further into a large window."},
                 "max_depth":{"type":"integer","minimum":1,"description":"Cap on the UIA-tree walk depth. Nodes whose rendered indent would exceed this are omitted. Omit for the default (25, or the saved get_window_state.max_depth on a read without query or full_output). Lower for deep menu / Electron trees."},
                 "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
@@ -482,6 +576,31 @@ impl Tool for GetWindowStateTool {
             Err(refusal) => return refusal,
         };
         let query = args.opt_str("query");
+        let detail = args.opt_str("detail").unwrap_or_else(|| "full".to_owned());
+        if !matches!(detail.as_str(), "full" | "skeleton") {
+            return ToolResult::error("detail must be full or skeleton");
+        }
+        let drill = args.opt_str("drill");
+        let progressive = detail == "skeleton" || drill.is_some();
+        if progressive && query.is_some() {
+            return ToolResult::error(
+                "query cannot be combined with detail:\"skeleton\" or drill; drill the region first, then use fresh element rows.",
+            );
+        }
+        if progressive && view.full_output {
+            return ToolResult::error(
+                "full_output cannot be combined with detail:\"skeleton\" or drill; omit full_output for a compact progressive read.",
+            );
+        }
+        let skeleton_depth = match args.get("skeleton_depth") {
+            None => cua_driver_core::window_skeleton::DEFAULT_SKELETON_DEPTH,
+            Some(value) => match value.as_u64().and_then(|v| usize::try_from(v).ok()) {
+                Some(depth @ 1..=10) => depth,
+                _ => {
+                    return ToolResult::error("skeleton_depth must be an integer between 1 and 10")
+                }
+            },
+        };
         let session_id = args.opt_str("_session_id");
         let screenshot_out_file = args.opt_str("screenshot_out_file");
         // `display_only` is the public form of the internal observation-only
@@ -494,7 +613,15 @@ impl Tool for GetWindowStateTool {
         // Optional caps — when omitted, fall back to the saved defaults or
         // the walker's built-in ones (#22865).
         let walk_defaults = cua_driver_core::walk_defaults::active();
-        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
+        let mut max_elements =
+            view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
+        // A progressive read must see below the depth it renders, or cut
+        // containers would be indistinguishable from walk truncation. Unlike
+        // the compact default read, skeleton/drill therefore uses the
+        // platform walk cap unless the caller explicitly chose max_elements.
+        if progressive && args.get("max_elements").is_none() {
+            max_elements = WALK_LIMITS.max_elements;
+        }
         let max_depth = view
             .max_depth(&args, WALK_LIMITS, walk_defaults, observation_only)
             .unwrap_or(crate::uia::DEFAULT_MAX_DEPTH);
@@ -645,6 +772,51 @@ impl Tool for GetWindowStateTool {
                 let mut invalidated = Vec::new();
 
                 if let Some((tr, payload, walk)) = tree_opt {
+                    let progressive_rows = progressive.then(|| skeleton_rows(&tr.nodes));
+                    let projection = if progressive {
+                        match cua_driver_core::window_skeleton::project_skeleton(
+                            progressive_rows.as_deref().unwrap_or(&[]),
+                            skeleton_depth,
+                            drill.as_deref(),
+                        ) {
+                            Ok(projection) => Some(projection),
+                            Err(error) => {
+                                let code = match error {
+                                    cua_driver_core::window_skeleton::DrillRefError::Malformed(
+                                        _,
+                                    ) => "invalid_drill_ref",
+                                    cua_driver_core::window_skeleton::DrillRefError::Stale(_) => {
+                                        "stale_drill_ref"
+                                    }
+                                };
+                                return ToolResult::error(error.to_string()).with_structured(
+                                    json!({
+                                        "status": "refused",
+                                        "refusal": { "code": code, "message": error.to_string() },
+                                        "pid": pid,
+                                        "window_id": hwnd,
+                                    }),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let tree_markdown = projection
+                        .as_ref()
+                        .map(|projection| projection.markdown.as_str())
+                        .unwrap_or(tr.tree_markdown.as_str());
+                    let included_ordinals = projection.as_ref().map(|projection| {
+                        projection
+                            .included_ordinals
+                            .iter()
+                            .copied()
+                            .collect::<std::collections::HashSet<_>>()
+                    });
+                    let depth_offset = projection
+                        .as_ref()
+                        .map(|projection| projection.depth_offset)
+                        .unwrap_or(0);
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let count = tr
                         .nodes
@@ -658,7 +830,7 @@ impl Tool for GetWindowStateTool {
                     }
                     header.push('\n');
                     content.push(cua_driver_core::protocol::Content::text(
-                        header + &tr.tree_markdown,
+                        header + tree_markdown,
                     ));
                     structured["element_count"] = json!(count);
                     // Verification consumes only structured rows, which still
@@ -666,7 +838,7 @@ impl Tool for GetWindowStateTool {
                     // native walk cannot prove absence in that projection.
                     structured["elements_complete"] =
                         json!(tr.elements_complete && !observation_only);
-                    structured["tree_markdown"] = json!(tr.tree_markdown);
+                    structured["tree_markdown"] = json!(tree_markdown);
                     walk.apply(&mut structured);
 
                     let (snapshot_id, replaced) = (!observation_only)
@@ -692,12 +864,28 @@ impl Tool for GetWindowStateTool {
                     let elements: Vec<serde_json::Value> = tr
                         .nodes
                         .iter()
-                        .filter_map(|n| build_element_entry(n, snapshot_id))
+                        .enumerate()
+                        .filter(|(ordinal, _)| {
+                            included_ordinals
+                                .as_ref()
+                                .is_none_or(|included| included.contains(ordinal))
+                        })
+                        .filter_map(|(ordinal, n)| {
+                            let mut entry = build_element_entry(n, snapshot_id)?;
+                            if let Some(rows) = &progressive_rows {
+                                entry["depth"] = json!(rows
+                                    .get(ordinal)
+                                    .map(|row| row.depth)
+                                    .unwrap_or(n.depth)
+                                    .saturating_sub(depth_offset));
+                            }
+                            Some(entry)
+                        })
                         .collect();
                     let elements = cua_driver_core::element_query::project_elements_for_query(
                         elements,
                         query.as_deref(),
-                        &tr.tree_markdown,
+                        tree_markdown,
                     );
                     // Screenshot pixels: the capture's top-left is the DWM
                     // bitmap origin (the inverse of the pixel tools'
@@ -716,11 +904,48 @@ impl Tool for GetWindowStateTool {
                     structured["total_element_count"] = json!(count);
                     structured["returned_element_count"] = json!(elements.len());
                     structured["elements"] = json!(elements);
+                    let observations = included_ordinals.as_ref().map_or_else(
+                        || build_observations(&tr.nodes),
+                        |included| {
+                            build_projected_observations(
+                                &tr.nodes,
+                                included,
+                                &progressive_rows
+                                    .as_ref()
+                                    .map(|rows| {
+                                        rows.iter().map(|row| row.depth).collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default(),
+                                depth_offset,
+                            )
+                        },
+                    );
                     cua_driver_core::element_query::publish_observations(
                         &mut structured,
-                        build_observations(&tr.nodes),
+                        observations,
                         query.as_deref(),
                     );
+                    if let Some(projection) = &projection {
+                        structured["detail"] = json!(if projection.drill_ref.is_some() {
+                            "drill"
+                        } else {
+                            "skeleton"
+                        });
+                        structured["skeleton_depth"] = json!(skeleton_depth);
+                        structured["hidden_row_count"] = json!(projection.hidden_row_count);
+                        structured["drill_targets"] = json!(projection.drill_targets);
+                        structured["tree_estimated_tokens"] = json!(tree_markdown.len() / 4);
+                        if let Some(reference) = &projection.drill_ref {
+                            structured["drill"] = json!({
+                                "ref": reference,
+                                "root_row_index": projection.root_ordinal,
+                                "root_element_index": projection.root_ordinal.and_then(|ordinal| {
+                                    tr.nodes.get(ordinal).and_then(|node| node.element_index)
+                                }),
+                                "note": "drill refs re-identify a region on a fresh read; use element_tokens from this response for actions",
+                            });
+                        }
+                    }
                     // Surface 6: snapshot id mirror for debug correlation.
                     if let Some(snapshot_id) = snapshot_id {
                         structured["snapshot_id"] = json!(
@@ -984,6 +1209,12 @@ mod display_only_tests {
             tool.def().input_schema["properties"]["display_only"]["type"],
             "boolean"
         );
+        assert_eq!(
+            tool.def().input_schema["properties"]["detail"]["enum"],
+            serde_json::json!(["full", "skeleton"])
+        );
+        assert!(tool.def().input_schema["properties"]["drill"].is_object());
+        assert!(tool.def().input_schema["properties"]["skeleton_depth"].is_object());
     }
 
     #[tokio::test]

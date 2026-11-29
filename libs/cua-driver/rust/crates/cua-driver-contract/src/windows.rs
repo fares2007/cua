@@ -126,10 +126,34 @@ pub struct GetWindowStateInput {
     #[schemars(schema_with = "bool_schema")]
     #[uniffi(default = None)]
     pub full_output: Option<bool>,
+    /// Response detail: `full` (default) or `skeleton`. A skeleton caps the
+    /// rendered tree at `skeleton_depth` and annotates cut containers with
+    /// child counts and a drill ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "detail_schema")]
+    #[uniffi(default = None)]
+    pub detail: Option<String>,
+    /// Rendered skeleton depth, 1 through 10 (default 3). This is a response
+    /// projection; it does not replace `max_depth`, which bounds the UIA walk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "positive_integer_schema")]
+    #[uniffi(default = None)]
+    pub skeleton_depth: Option<u32>,
+    /// Opaque drill ref copied from a cut skeleton row. A drill re-identifies
+    /// that row on a fresh full walk and returns only its subtree. It is not
+    /// an element_token and cannot be used as an action target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "string_schema")]
+    #[uniffi(default = None)]
+    pub drill: Option<String>,
 }
 
 fn tree_format_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"type":"string", "enum":["markdown","elements","both"]})
+}
+
+fn detail_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type":"string", "enum":["full","skeleton"]})
 }
 
 /// Bounds of the accessibility-walk budget, shared with every live backend
@@ -165,6 +189,25 @@ impl ToolInput for GetWindowStateInput {
         if self.include_accessibility_tree == Some(false) && self.include_screenshot == Some(false)
         {
             return Err("window observation requires accessibility or screenshot capture".into());
+        }
+        if self
+            .detail
+            .as_deref()
+            .is_some_and(|detail| !matches!(detail, "full" | "skeleton"))
+        {
+            return Err("detail must be full or skeleton".into());
+        }
+        if self
+            .skeleton_depth
+            .is_some_and(|depth| !(1..=10).contains(&depth))
+        {
+            return Err("skeleton_depth must be between 1 and 10".into());
+        }
+        if self.drill.is_some() && self.query.is_some() {
+            return Err("drill cannot be combined with query".into());
+        }
+        if self.detail.as_deref() == Some("skeleton") && self.query.is_some() {
+            return Err("detail skeleton cannot be combined with query".into());
         }
         Ok(())
     }
