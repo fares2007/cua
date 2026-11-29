@@ -4,6 +4,7 @@
 
 ### Features
 
+* **cua-driver:** add optional `observe:true` auto-observation to Windows click, double-click, right-click, type-text, set-value, scroll, press-key and hotkey actions. The action result carries a compact before/after structural diff in `observe` (`changed`, `unchanged`, or `unknown`), capped at 1600 bytes, without publishing snapshots or weakening the action's existing confirmation effect.
 * **cua-driver:** accept `element_index` row numbers on element-targeting actions, with snapshot-safe stale refusals that name the repairing `get_window_state` call; `get_window_state` now prints one copyable element-action example, and invalid argument refusals suggest close valid spellings with minimal examples.
 * **cua-driver:** add `value_contains`, `name_contains`, and contains-scoped `case_insensitive` element predicates to `verify_state`.
 * **cua-driver:** add an opt-in Windows keyboard foreground fallback chain. XAML hotkeys first use UIA accelerator activation and bounded menu expansion, then may use SendInput only with `delivery_mode:"foreground"` or per-call `allow_foreground_fallback:true`; `press_key` and `type_text` can use the same explicit fallback when background delivery is known to be dropped. Foreground keyboard results report focus-borrowed duration and restoration state.

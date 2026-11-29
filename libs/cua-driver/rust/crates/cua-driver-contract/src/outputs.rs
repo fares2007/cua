@@ -692,6 +692,38 @@ pub struct ActionEscalation {
     pub reason: ActionEscalationReason,
 }
 
+/// What a bounded before/after accessibility-tree comparison observed. This is
+/// observational evidence only: it is deliberately separate from the action's
+/// confirmation `effect`, so `unknown` can never be read as success.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionObservationEffect {
+    Changed,
+    Unchanged,
+    Unknown,
+}
+
+/// The compact result of an action's optional `observe:true` read.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
+pub struct ActionObservation {
+    pub effect: ActionObservationEffect,
+    /// Capped structural diff summary (`+` added, `~` changed, `-` removed),
+    /// never the full tree. Empty when no trustworthy comparison was available.
+    pub diff: String,
+    pub added: u32,
+    pub changed: u32,
+    pub removed: u32,
+    /// The diff summary itself was clipped to its documented byte cap.
+    pub diff_truncated: bool,
+    /// One or both tree reads were bounded or degraded, so an empty diff is
+    /// reported as `unknown` rather than `unchanged`.
+    pub partial: bool,
+    /// Why the observation is `unknown`, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct ActionResult {
@@ -734,6 +766,11 @@ pub struct ActionResult {
     )]
     #[schemars(schema_with = "object_schema")]
     pub fast_path: Option<String>,
+    /// Present only when the caller passed `observe:true` on a supporting
+    /// platform action. The nested `effect` is the observed tree comparison,
+    /// not confirmation that the action achieved the caller's intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observe: Option<ActionObservation>,
 }
 
 /// A call an agent can make next: `{tool, arguments}`.
@@ -940,6 +977,7 @@ mod tests {
             hint: None,
             next_call: None,
             fast_path: None,
+            observe: None,
         }
     }
 
@@ -1003,9 +1041,28 @@ mod tests {
                 "fast_path",
                 "hint",
                 "next_call",
+                "observe",
                 "route",
                 "summary"
             ]
+        );
+        let observe = object_variant(&properties["observe"]);
+        assert_eq!(observe["additionalProperties"], false);
+        assert_eq!(
+            observe["properties"]["effect"]["enum"],
+            json!(["changed", "unchanged", "unknown"])
+        );
+        assert_eq!(
+            observe["required"],
+            json!([
+                "effect",
+                "diff",
+                "added",
+                "changed",
+                "removed",
+                "diff_truncated",
+                "partial"
+            ])
         );
         assert_eq!(
             properties["effect"]["enum"],

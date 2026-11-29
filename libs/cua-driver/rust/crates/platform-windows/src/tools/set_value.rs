@@ -52,6 +52,7 @@ impl Tool for SetValueTool {
                     "element_token": cua_driver_core::tool_schema::element_token_schema(),
                     "element_index": cua_driver_core::tool_schema::element_index_schema(),
                     "value":{"type":"string","description":"New value. UIA will coerce to the element's native type."},
+                    "observe": super::observe::schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
             }),

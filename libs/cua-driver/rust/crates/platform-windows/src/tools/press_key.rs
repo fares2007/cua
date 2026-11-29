@@ -63,6 +63,7 @@ impl Tool for PressKeyTool {
                     "x":{"type":"number","description":"Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the key. Use when the key must go to a Chromium/Electron surface the UIA path can't focus. Pass with y, no element_index or element_token."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y (see x)."},
                     "window_id":{"type":"integer","description":"HWND for the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window."},
+                    "observe": super::observe::schema(),
                     "delivery_mode": crate::input::delivery::delivery_mode_schema(),
                     "allow_foreground_fallback": cua_driver_core::tool_schema::allow_foreground_fallback_schema()
                 },"additionalProperties":false

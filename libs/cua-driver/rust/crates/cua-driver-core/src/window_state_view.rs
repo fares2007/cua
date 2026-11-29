@@ -46,6 +46,43 @@ const DIFF_CELL_LIMIT: usize = 6_000_000;
 /// it: return the full read instead.
 const DIFF_MAX_PERCENT_OF_FULL: usize = 60;
 
+/// Byte cap for the compact structural diff attached to an action observation.
+/// The cap is in UTF-8 bytes; rows are clipped only at character boundaries.
+pub const ACTION_DIFF_MAX_BYTES: usize = 1_600;
+/// One row stays short even when it carries a large document value.
+const ACTION_DIFF_ROW_MAX_BYTES: usize = 160;
+
+/// The compact, capped form of a markdown-row diff for action auto-observe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactActionDiff {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    /// Human- and model-readable rows (`+`, `~`, `-`), never the full tree.
+    pub text: String,
+    /// Rows or row text were omitted/clipped to fit [`ACTION_DIFF_MAX_BYTES`].
+    pub truncated: bool,
+}
+
+/// Why a compact action diff could not be computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionDiffError {
+    TooLarge,
+}
+
+/// Diff two tree markdown reads and render only the compact action-observation
+/// summary. This deliberately reuses the same row parser, pairing and LCS as
+/// `since` diffs; only the renderer is smaller.
+pub fn compact_action_diff(
+    old_markdown: &str,
+    new_markdown: &str,
+) -> Result<CompactActionDiff, ActionDiffError> {
+    let report = diff_markdown(old_markdown, new_markdown).map_err(|error| match error {
+        DiffError::TooLarge => ActionDiffError::TooLarge,
+    })?;
+    Ok(report.compact_render(ACTION_DIFF_MAX_BYTES))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeFormat {
     /// Compact markdown only (default).
@@ -182,7 +219,7 @@ impl ViewOptions {
             Some(_) => {
                 return Err(ToolResult::error(
                     "tree_format must be one of \"markdown\", \"elements\", \"both\".",
-                ))
+                ));
             }
         };
         let since = match args.get("since") {
@@ -197,7 +234,7 @@ impl ViewOptions {
             Some(_) => {
                 return Err(ToolResult::error(
                     "since must be a snapshot_id string from an earlier get_window_state.",
-                ))
+                ));
             }
         };
         Ok(Self {
@@ -572,8 +609,7 @@ fn token_hint(snapshot_id: &str, md: &str, truncated: bool, ctx: &ViewContext<'_
     };
     let mut hint = format!(
         "\nelement_token for row [N] = {snapshot_id}:N; example: click({{\"pid\":{},\"window_id\":{},\"element_index\":{example}}})",
-        ctx.pid,
-        ctx.window_id
+        ctx.pid, ctx.window_id
     );
     if truncated {
         if let Some(last) = rows.iter().filter_map(|row| row.index).max() {
@@ -1167,9 +1203,69 @@ fn diff_ops(old: &[Row], new: &[Row]) -> Result<Vec<Op>, DiffError> {
     Ok(ops)
 }
 
+/// Compact a markdown row onto one line and at most `max_bytes` UTF-8 bytes.
+/// Returns whether either form of clipping happened.
+fn compact_row_text(text: &str, max_bytes: usize) -> (String, bool) {
+    let one_line = text.split('\n').collect::<Vec<_>>().join("\\n");
+    if one_line.len() <= max_bytes {
+        return (one_line, text.contains('\n'));
+    }
+    let keep = max_bytes.saturating_sub(3);
+    let end = one_line
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|index| *index <= keep)
+        .last()
+        .unwrap_or(0);
+    (format!("{}...", &one_line[..end]), true)
+}
+
 impl DiffReport {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+
+    /// Render the same classified rows in the bounded action-observation form.
+    /// Rows that do not fit whole are omitted rather than cut in half; a row
+    /// whose own text is too long is clipped at a character boundary.
+    fn compact_render(&self, max_bytes: usize) -> CompactActionDiff {
+        let header = if self.is_empty() {
+            "no structural change".to_owned()
+        } else {
+            format!(
+                "{} added, {} changed, {} removed",
+                self.added.len(),
+                self.changed.len(),
+                self.removed.len()
+            )
+        };
+        let mut text = header;
+        let mut truncated = false;
+        let rows = self
+            .added
+            .iter()
+            .map(|row| ('+', row))
+            .chain(self.changed.iter().map(|row| ('~', row)))
+            .chain(self.removed.iter().map(|row| ('-', row)));
+        for (prefix, row) in rows {
+            let (row_text, row_clipped) = compact_row_text(&row.text, ACTION_DIFF_ROW_MAX_BYTES);
+            let line = format!("\n{prefix} {row_text}");
+            if text.len() + line.len() > max_bytes {
+                truncated = true;
+                break;
+            }
+            truncated |= row_clipped;
+            text.push_str(&line);
+        }
+        let shown = text.lines().count().saturating_sub(1);
+        truncated |= shown < self.added.len() + self.changed.len() + self.removed.len();
+        CompactActionDiff {
+            added: self.added.len(),
+            changed: self.changed.len(),
+            removed: self.removed.len(),
+            text,
+            truncated,
+        }
     }
 
     fn render_len(&self) -> usize {
@@ -1317,6 +1413,54 @@ mod tests {
         let report = diff_markdown(OLD, &new).unwrap();
         assert_eq!(report.changed.len(), 1);
         assert_eq!(report.changed[0].index, None);
+    }
+
+    #[test]
+    fn compact_action_diff_reports_counts_and_rows_without_the_tree() {
+        let new = OLD.replace("\"a\"", "\"ab\"").replace(
+            "AXButton \"Cancel\" [id=cancel",
+            "AXButton \"Help\" [id=help",
+        );
+        let diff = compact_action_diff(OLD, &new).unwrap();
+        assert_eq!((diff.added, diff.changed, diff.removed), (1, 1, 1));
+        assert!(diff.text.starts_with("1 added, 1 changed, 1 removed"));
+        assert!(diff.text.contains("~ [1] AXTextField \"Name\" = \"ab\""));
+        assert!(diff.text.contains("+ [3] AXButton \"Help\""));
+        assert!(diff.text.contains("- [3] AXButton \"Cancel\""));
+        assert!(!diff.text.contains("AXStaticText = \"hello\""));
+        assert!(!diff.truncated);
+
+        let unchanged = compact_action_diff(OLD, OLD).unwrap();
+        assert_eq!(unchanged.text, "no structural change");
+        assert_eq!(
+            (unchanged.added, unchanged.changed, unchanged.removed),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn compact_action_diff_stays_under_the_byte_cap_on_large_trees() {
+        let long_label = "é".repeat(300);
+        let old_rows = (0..180)
+            .map(|index| format!("  - [{index}] AXButton \"old{index} {long_label}\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let new_rows = (0..180)
+            .map(|index| format!("  - [{index}] AXButton \"new{index} {long_label}\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = format!("- [999] AXWindow \"Doc\"\n{old_rows}");
+        let new = format!("- [999] AXWindow \"Doc\"\n{new_rows}");
+
+        let diff = compact_action_diff(&old, &new).unwrap();
+        assert!(
+            diff.text.len() <= ACTION_DIFF_MAX_BYTES,
+            "{}",
+            diff.text.len()
+        );
+        assert!(diff.truncated);
+        assert!(diff.added + diff.changed + diff.removed > 0);
+        assert!(diff.text.is_char_boundary(diff.text.len()));
     }
 
     #[test]
@@ -1534,7 +1678,7 @@ mod tests {
             .unwrap();
         assert!(text_of(&content).contains(&format!(
             "this read stops at row [{last}], so rows past it from a larger read are not in s000000f4"
-        )));
+        )))
     }
 
     #[test]

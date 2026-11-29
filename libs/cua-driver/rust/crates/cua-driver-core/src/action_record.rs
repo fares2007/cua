@@ -477,6 +477,7 @@ impl ActionExecutionRecord {
             hint: None,
             next_call: None,
             fast_path: None,
+            observe: None,
         })
     }
 

@@ -157,6 +157,7 @@ Action facts are not task outcomes:
 | `refused`            | The route deliberately did not deliver                                                                |
 | `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `dom`, or `trusted_input` |
 | `escalation`         | Suggested next route/reason, never authorization or an automatic retry                                |
+| `observe`            | Optional compact before/after tree comparison (`changed`/`unchanged`/`unknown`); observational evidence, never confirmation |
 | `hint`               | One sentence on what to do next; see [Refusals and hints](#refusals-and-hints)                        |
 | `next_call`          | `{tool, arguments}` safe to run as is; see [Refusals and hints](#refusals-and-hints)                  |
 

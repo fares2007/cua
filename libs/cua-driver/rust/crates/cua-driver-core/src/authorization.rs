@@ -774,6 +774,17 @@ pub fn enforcement_adapters_for_call(
         add("browser_prepare.isolated");
     }
 
+    let action_observes_window = matches!(
+        tool,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "type_text"
+            | "set_value"
+            | "scroll"
+            | "press_key"
+            | "hotkey"
+    ) && args.get("observe").and_then(Value::as_bool) == Some(true);
     if matches!(
         tool,
         "get_desktop_state"
@@ -786,11 +797,12 @@ pub fn enforcement_adapters_for_call(
             | "get_browser_state"
             | "zoom"
             | "start_recording"
-    ) || (tool == "page"
-        && matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("get_text" | "query_dom")
-        ))
+    ) || action_observes_window
+        || (tool == "page"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("get_text" | "query_dom")
+            ))
         || (tool == "browser_dialog"
             && args.get("action").and_then(Value::as_str) == Some("inspect"))
     {
@@ -1628,6 +1640,38 @@ mod tests {
             advertised_risk_for("browser_motion_policy_unreviewed").class,
             RiskClass::Unclassified
         );
+    }
+
+    #[test]
+    fn observe_true_composes_private_observation_with_desktop_input() {
+        for tool in [
+            "click",
+            "double_click",
+            "right_click",
+            "type_text",
+            "set_value",
+            "scroll",
+            "press_key",
+            "hotkey",
+        ] {
+            let observed =
+                enforcement_adapters_for_call(tool, &serde_json::json!({"observe": true}))
+                    .into_iter()
+                    .map(|adapter| adapter.id)
+                    .collect::<Vec<_>>();
+            assert!(
+                observed.contains(&"private_observation"),
+                "{tool}: {observed:?}"
+            );
+            assert!(observed.contains(&"desktop_input"), "{tool}: {observed:?}");
+
+            let plain = enforcement_adapters_for_call(tool, &serde_json::json!({}))
+                .into_iter()
+                .map(|adapter| adapter.id)
+                .collect::<Vec<_>>();
+            assert!(plain.contains(&"desktop_input"), "{tool}: {plain:?}");
+            assert!(!plain.contains(&"private_observation"), "{tool}: {plain:?}");
+        }
     }
 
     #[test]
