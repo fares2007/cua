@@ -28,15 +28,18 @@ impl Tool for ScrollTool {
             // Description ported from Swift `ScrollTool.swift` with the
             // Windows-specific transport note (WM_VSCROLL/WM_HSCROLL).
             description: "Scroll the target pid's focused region.\n\n\
-                Windows transport: WM_VSCROLL / WM_HSCROLL posted to the window — the same \
-                events the OS sends when scrollbars or trackpads scroll, so any window that \
-                handles scrollbars correctly responds to this. Swift uses synthesized \
-                keystrokes (PageDown / arrow keys) via auth-signed SLEventPostToPid; both \
-                approaches reach backgrounded windows.\n\n\
-                Mapping: `by: \"page\"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; \
-                `by: \"line\"` → SB_LINEDOWN/UP/LEFT/RIGHT × amount.\n\n\
-                Note: `element_token` is accepted for cross-platform parity but currently \
-                no-op on Windows (UIA SetFocus not wired up yet — same caveat as `press_key`).".into(),
+                Windows transport: an explicit element target uses that element's UIA \
+                ScrollPattern. Without an element target, the driver first looks for the \
+                window's largest directionally-scrollable UIA surface (the main document \
+                rather than auxiliary strips) and scrolls it through the background-safe \
+                accessibility channel. If no suitable UIA scroller exists, it falls back to \
+                WM_VSCROLL / WM_HSCROLL posted to the window — the same events the OS sends \
+                when scrollbars or trackpads scroll, so native Win32 windows that handle \
+                scrollbars correctly still respond. Swift uses synthesized keystrokes \
+                (PageDown / arrow keys) via auth-signed SLEventPostToPid; both approaches \
+                reach backgrounded windows.\n\n\
+                Mapping: `by: \"page\"` → large UIA increments or SB_PAGEDOWN/UP/LEFT/RIGHT × amount; \
+                `by: \"line\"` → small UIA increments or SB_LINEDOWN/UP/LEFT/RIGHT × amount.".into(),
             input_schema: json!({
                 "type":"object","required":["direction"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -117,6 +120,11 @@ impl Tool for ScrollTool {
             Some(d) => d.to_owned(),
             None => return ToolResult::error("Missing required string field direction."),
         };
+        if !matches!(direction.as_str(), "up" | "down" | "left" | "right") {
+            return ToolResult::error(format!(
+                "scroll: unknown direction \"{direction}\" — expected up, down, left, right."
+            ));
+        }
         let amount = args.u64_or("amount", 3).clamp(1, 50) as u32;
 
         // Swift error wording 1:1.
@@ -185,6 +193,7 @@ impl Tool for ScrollTool {
                 None
             };
             let direction_for_uia = direction.clone();
+            let by_for_uia = by.clone();
             let uia_result = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
@@ -200,6 +209,7 @@ impl Tool for ScrollTool {
                             retained.as_ptr(),
                             &direction_for_uia,
                             amount,
+                            &by_for_uia,
                         )
                     }
                 }
@@ -240,6 +250,82 @@ impl Tool for ScrollTool {
                     "verified": false,
                     "delivery_mode": "background"
                 }));
+            }
+        }
+
+        // XAML/UWP documents commonly ignore posted WM_*SCROLL messages even
+        // though their document or ScrollViewer exposes a working UIA
+        // ScrollPattern. Before falling back to the legacy message transport,
+        // automatically use the window's largest directionally-scrollable
+        // surface. Pixel-targeted scrolls are excluded: their coordinate means
+        // a nested surface was requested, and background pixel scrolling has a
+        // separate honest refusal below.
+        let point_targeted = args.get("x").is_some_and(serde_json::Value::is_number)
+            || args.get("y").is_some_and(serde_json::Value::is_number);
+        if elem_idx.is_none() && delivery.is_background() && !point_targeted {
+            use crate::uia::windows_enum::WindowScrollOutcome;
+            let direction_for_window_uia = direction.clone();
+            let by_for_window_uia = by.clone();
+            let outcome = tokio::task::spawn_blocking({
+                let admitted = admitted.clone();
+                move || {
+                    let _admission = &admitted;
+                    crate::uia::windows_enum::try_scroll_window_ui(
+                        hwnd as isize,
+                        &direction_for_window_uia,
+                        amount,
+                        &by_for_window_uia,
+                    )
+                }
+            })
+            .await
+            // A join panic cannot tell whether a scroll loop had already
+            // started, so treat it as effect-ambiguous rather than replaying.
+            .unwrap_or(WindowScrollOutcome::ActivationUnavailable);
+            match outcome {
+                WindowScrollOutcome::Scrolled => {
+                    return ToolResult::text(format!(
+                        "Scrolled {direction} {amount} ticks via UIA ScrollPattern on the window's primary scroll surface (delivery_mode:background)."
+                    ))
+                    .with_structured(serde_json::json!({
+                        "path": "uia",
+                        "verified": false,
+                        "delivery_mode": "background",
+                        "auto_target": true
+                    }));
+                }
+                WindowScrollOutcome::Miss
+                | WindowScrollOutcome::ScanUnavailable
+                | WindowScrollOutcome::Busy => {
+                    tracing::debug!(
+                        target: "scroll",
+                        "automatic UIA scroll unavailable before input for hwnd 0x{hwnd:x}: {outcome:?}; trying posted scrollbar messages"
+                    );
+                }
+                WindowScrollOutcome::ActivationUnavailable | WindowScrollOutcome::Timeout => {
+                    let status = if outcome == WindowScrollOutcome::Timeout {
+                        "timeout"
+                    } else {
+                        "unavailable"
+                    };
+                    return cua_driver_core::delivery::background_unavailable_result(
+                        format!(
+                            "UIA window scroll {status} for pid {pid}. No fallback input was sent. \
+                             Inspect the scroll position before retrying; if the provider does not \
+                             recover, retry this action with delivery_mode:\"foreground\"."
+                        ),
+                        "background_unavailable",
+                        format!(
+                            "the UIA scroll provider is {status}; retry this action with delivery_mode:\"foreground\"."
+                        ),
+                        serde_json::json!({
+                            "uia_status": status,
+                            "path": "ax",
+                            "verified": false,
+                            "effect": "unverifiable",
+                        }),
+                    );
+                }
             }
         }
 

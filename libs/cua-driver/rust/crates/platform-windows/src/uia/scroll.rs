@@ -45,9 +45,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollItemPattern,
-    IUIAutomationScrollPattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
-    UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    IUIAutomationScrollPattern, ScrollAmount, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+    ScrollAmount_SmallIncrement, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
 };
 
 /// Return UIA's live IsOffscreen state for a retained element pointer.
@@ -128,6 +128,35 @@ pub unsafe fn scroll_into_view_and_recenter(
     result
 }
 
+/// Translate the tool's public direction/granularity pair into UIA's
+/// horizontal/vertical `ScrollAmount` pair.
+///
+/// UIA exposes small/large increments rather than line/page constants. The
+/// natural mapping is line → small, page → large; unknown `by` values keep the
+/// historical line behaviour because the tool's post-message fallback treats
+/// every non-`page` value as line granularity too.
+pub(crate) fn scroll_amount_pair(
+    direction: &str,
+    by: &str,
+) -> anyhow::Result<(ScrollAmount, ScrollAmount)> {
+    if !matches!(direction, "up" | "down" | "left" | "right") {
+        anyhow::bail!("unknown scroll direction {direction:?}");
+    }
+    let decrement = matches!(direction, "up" | "left");
+    let page = by == "page";
+    let amount = match (decrement, page) {
+        (true, true) => ScrollAmount_LargeDecrement,
+        (true, false) => ScrollAmount_SmallDecrement,
+        (false, true) => ScrollAmount_LargeIncrement,
+        (false, false) => ScrollAmount_SmallIncrement,
+    };
+    if matches!(direction, "left" | "right") {
+        Ok((amount, ScrollAmount_NoAmount))
+    } else {
+        Ok((ScrollAmount_NoAmount, amount))
+    }
+}
+
 /// Scroll a cached UIA scroll container in the requested direction.
 ///
 /// WebView2/Tauri content can expose a real `ScrollPattern` even though its
@@ -143,6 +172,7 @@ pub unsafe fn scroll_element(
     element_ptr: usize,
     direction: &str,
     amount: u32,
+    by: &str,
 ) -> anyhow::Result<()> {
     if element_ptr == 0 {
         anyhow::bail!("cached UIA scroll element is null");
@@ -155,21 +185,11 @@ pub unsafe fn scroll_element(
     let scroll = pattern
         .cast::<IUIAutomationScrollPattern>()
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern cast failed: {e}"))?;
-    let vertical = match direction {
-        "up" => ScrollAmount_LargeDecrement,
-        "down" => ScrollAmount_LargeIncrement,
-        "left" => ScrollAmount_LargeDecrement,
-        "right" => ScrollAmount_LargeIncrement,
-        other => anyhow::bail!("unknown scroll direction {other:?}"),
-    };
-    let horizontal = matches!(direction, "left" | "right");
+    let (horizontal_amount, vertical_amount) = scroll_amount_pair(direction, by)?;
     for _ in 0..amount.max(1) {
-        let result = if horizontal {
-            scroll.Scroll(vertical, ScrollAmount_NoAmount)
-        } else {
-            scroll.Scroll(ScrollAmount_NoAmount, vertical)
-        };
-        result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
+        scroll
+            .Scroll(horizontal_amount, vertical_amount)
+            .map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
     }
     std::mem::forget(elem);
     Ok(())
@@ -266,4 +286,50 @@ unsafe fn scroll_ancestors_into_view(
 
     let rect = elem.CurrentBoundingRectangle().ok()?;
     Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scroll_amount_pair;
+    use windows::Win32::UI::Accessibility::{
+        ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+        ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
+    };
+
+    #[test]
+    fn scroll_amount_pair_maps_line_to_small_and_page_to_large() {
+        assert_eq!(
+            scroll_amount_pair("up", "line").unwrap(),
+            (ScrollAmount_NoAmount, ScrollAmount_SmallDecrement)
+        );
+        assert_eq!(
+            scroll_amount_pair("down", "page").unwrap(),
+            (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement)
+        );
+        assert_eq!(
+            scroll_amount_pair("left", "line").unwrap(),
+            (ScrollAmount_SmallDecrement, ScrollAmount_NoAmount)
+        );
+        assert_eq!(
+            scroll_amount_pair("right", "page").unwrap(),
+            (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount)
+        );
+    }
+
+    #[test]
+    fn scroll_amount_pair_preserves_line_default_and_rejects_bad_direction() {
+        assert_eq!(
+            scroll_amount_pair("down", "unexpected").unwrap(),
+            (ScrollAmount_NoAmount, ScrollAmount_SmallIncrement)
+        );
+        assert!(scroll_amount_pair("diagonal", "page").is_err());
+    }
+
+    #[test]
+    fn scroll_amount_pair_uses_large_decrements_for_reverse_page_scrolls() {
+        assert_eq!(
+            scroll_amount_pair("up", "page").unwrap(),
+            (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement)
+        );
+    }
 }

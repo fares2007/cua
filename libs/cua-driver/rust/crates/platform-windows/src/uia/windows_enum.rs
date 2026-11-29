@@ -20,7 +20,7 @@ use cua_driver_core::single_flight::SingleFlight;
 
 use anyhow::Context;
 use windows::core::Interface;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -28,12 +28,14 @@ use windows::Win32::System::Variant::VT_BSTR;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomationElement,
     IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationTogglePattern, TreeScope_Children, TreeScope_Subtree,
-    UIA_AcceleratorKeyPropertyId, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    TreeScope_Children, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
+    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_DocumentControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
-    UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_PROPERTY_ID,
 };
 
 /// HRESULT for "COM already initialized in another mode on this thread."
@@ -347,6 +349,301 @@ impl PointInvokeOutcome {
     }
 }
 
+/// The bounded result of automatically scrolling a window's primary UIA
+/// scroll surface. `Miss` and `ScanUnavailable` are pre-input outcomes: callers
+/// may use their legacy message transport. `ActivationUnavailable` and
+/// `Timeout` are effect-ambiguous after a scroll provider was selected, so
+/// callers must not replay through another transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowScrollOutcome {
+    Scrolled,
+    Miss,
+    ScanUnavailable,
+    ActivationUnavailable,
+    Busy,
+    Timeout,
+}
+
+impl WindowScrollOutcome {
+    fn from_worker(result: Result<Self, UiaDeadlineError>) -> Self {
+        match result {
+            Ok(outcome) => outcome,
+            Err(UiaDeadlineError::Busy) => Self::Busy,
+            Err(UiaDeadlineError::Timeout) => Self::Timeout,
+            // The worker failed before its scan could start, so no input was
+            // attempted and the caller may use its non-UIA transport.
+            Err(UiaDeadlineError::Unavailable) => Self::ScanUnavailable,
+        }
+    }
+}
+
+fn clipped_rect_area(rect: RECT, clip: RECT) -> i64 {
+    let left = rect.left.max(clip.left) as i64;
+    let top = rect.top.max(clip.top) as i64;
+    let right = rect.right.min(clip.right) as i64;
+    let bottom = rect.bottom.min(clip.bottom) as i64;
+    let width = (right - left).max(0);
+    let height = (bottom - top).max(0);
+    width.saturating_mul(height)
+}
+
+/// Rank an automatic window-scroll candidate. A surface that says it can
+/// scroll in the requested direction must outrank even a much larger piece of
+/// chrome that cannot: Notepad's tab ListView is wider than its ScrollViewer
+/// but immediately rejects vertical Scroll calls. Among viable surfaces,
+/// document content is preferred over wrappers and scrollbars; area remains
+/// the final tie-breaker. Availability is a ranking signal, not a hard filter,
+/// because some document providers report stale directional state while still
+/// accepting Scroll when explicitly targeted.
+fn scroll_candidate_score(area: i64, is_document: bool, direction_matches: bool) -> i64 {
+    const DIRECTIONAL_BONUS: i64 = i64::MAX / 4;
+    const DOCUMENT_BONUS: i64 = i64::MAX / 8;
+    area.saturating_add(if direction_matches {
+        DIRECTIONAL_BONUS
+    } else {
+        0
+    })
+    .saturating_add(if is_document { DOCUMENT_BONUS } else { 0 })
+}
+
+/// Scroll the largest directionally-scrollable UIA element in `hwnd`'s
+/// subtree. This is the window-scoped counterpart of passing a scrollable
+/// element token: modern XAML/UWP documents ignore posted WM_*SCROLL messages,
+/// while their document/ScrollViewer automation peers expose a working
+/// ScrollPattern. Largest visible area approximates the window's primary
+/// content surface and avoids small auxiliary scrollers such as tab strips.
+pub(crate) fn try_scroll_window_ui(
+    hwnd: isize,
+    direction: &str,
+    amount: u32,
+    by: &str,
+) -> WindowScrollOutcome {
+    let direction = direction.to_owned();
+    let by = by.to_owned();
+    WindowScrollOutcome::from_worker(run_uia_with_deadline_cancelable(
+        "window scroll surface",
+        SUBTREE_OP_TIMEOUT,
+        "an unknown-effect error without another input attempt",
+        move |cancelled| try_scroll_window_ui_unbounded(hwnd, &direction, amount, &by, &cancelled),
+    ))
+}
+
+fn try_scroll_window_ui_unbounded(
+    hwnd: isize,
+    direction: &str,
+    amount: u32,
+    by: &str,
+    cancelled: &AtomicBool,
+) -> WindowScrollOutcome {
+    use WindowScrollOutcome::{ActivationUnavailable, Miss, ScanUnavailable, Scrolled, Timeout};
+
+    // Keep this first so COM interfaces drop before CoUninitialize.
+    let _com = ComInit::new();
+    if hwnd == 0 {
+        return ScanUnavailable;
+    }
+    let uia = match get_uia() {
+        Some(u) => u,
+        None => return ScanUnavailable,
+    };
+    unsafe {
+        let root = match uia.ElementFromHandle(HWND(hwnd as *mut _)) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(target: "scroll", "ElementFromHandle(0x{hwnd:x}) failed: {e}");
+                return ScanUnavailable;
+            }
+        };
+        let cond = match uia.CreateTrueCondition() {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(target: "scroll", "CreateTrueCondition failed: {e}");
+                return ScanUnavailable;
+            }
+        };
+        let arr = match root.FindAll(TreeScope_Subtree, &cond) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::debug!(target: "scroll", "FindAll(Subtree) on 0x{hwnd:x} failed: {e}");
+                return ScanUnavailable;
+            }
+        };
+        let n = match arr.Length() {
+            Ok(n) => n,
+            Err(_) => return ScanUnavailable,
+        };
+        let horizontal = matches!(direction, "left" | "right");
+        let root_rect = root.CurrentBoundingRectangle().ok();
+        // Keep the owning element alive alongside its pattern as a defensive
+        // mirror of the proven element-token route. COM pattern interfaces are
+        // independently reference-counted, but retaining the owner costs little
+        // and removes provider lifetime as a variable in this background scan.
+        let mut best: Option<(
+            IUIAutomationScrollPattern,
+            IUIAutomationElement,
+            i64,
+            i32,
+            String,
+            bool,
+        )> = None;
+        let mut pattern_candidates = 0i32;
+        for i in 0..n {
+            if cancelled.load(Ordering::Acquire) {
+                return Timeout;
+            }
+            // One wedged or partial provider must not poison the whole window scan.
+            // XAML trees commonly contain a few peers whose properties fail even
+            // while the document's ScrollPattern is healthy; skip those nodes and
+            // keep looking for a usable primary surface.
+            let elem = match arr.GetElement(i) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let rect = match elem.CurrentBoundingRectangle() {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let width = (rect.right - rect.left).max(0) as i64;
+            let height = (rect.bottom - rect.top).max(0) as i64;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let has_scroll =
+                match point_pattern_available(elem.GetCurrentPattern(UIA_ScrollPatternId)) {
+                    Ok(available) => available,
+                    Err(_) => continue,
+                };
+            if !has_scroll {
+                continue;
+            }
+            // Availability was classified above; this second query keeps the
+            // unsupported-pattern handling in one place and yields the typed
+            // pattern only for candidates.
+            let pattern_object = match elem.GetCurrentPattern(UIA_ScrollPatternId) {
+                Ok(pattern) => pattern,
+                Err(_) => continue,
+            };
+            let scroll = match pattern_object.cast::<IUIAutomationScrollPattern>() {
+                Ok(pattern) => pattern,
+                Err(_) => continue,
+            };
+            pattern_candidates += 1;
+            // Directional availability is a ranking signal rather than a hard
+            // filter: some document peers report stale state while accepting
+            // Scroll when explicitly targeted. It still must outrank area,
+            // because auxiliary lists can be wide yet reject the requested
+            // direction outright (Notepad's tab strip does exactly that).
+            let direction_matches = if horizontal {
+                scroll.CurrentHorizontallyScrollable()
+            } else {
+                scroll.CurrentVerticallyScrollable()
+            }
+            .map(|value| value.as_bool())
+            .unwrap_or(false);
+            let control_type = elem
+                .CurrentControlType()
+                .map(|control_type| control_type.0)
+                .unwrap_or(-1);
+            let class_name = elem
+                .CurrentClassName()
+                .map(|class_name| class_name.to_string())
+                .unwrap_or_default();
+            // Disabled or genuinely off-screen scrollers cannot be the window's
+            // primary surface. Property-read failures are non-fatal: many
+            // providers omit these optional properties on otherwise valid nodes.
+            let disabled = elem
+                .CurrentIsEnabled()
+                .map(|value| !value.as_bool())
+                .unwrap_or(false);
+            let offscreen = elem
+                .CurrentIsOffscreen()
+                .map(|value| value.as_bool())
+                .unwrap_or(false);
+            if disabled || offscreen {
+                tracing::debug!(
+                    target: "scroll",
+                    "rejecting scroll candidate {i} in 0x{hwnd:x}: control_type={control_type} class={class_name:?} disabled={disabled} offscreen={offscreen} direction_matches={direction_matches}"
+                );
+                continue;
+            }
+            let area = match root_rect {
+                Some(container) => clipped_rect_area(rect, container),
+                None => width.saturating_mul(height),
+            };
+            if area <= 0 {
+                tracing::debug!(
+                    target: "scroll",
+                    "rejecting zero-area scroll candidate {i} in 0x{hwnd:x}: control_type={control_type} class={class_name:?} direction_matches={direction_matches}"
+                );
+                continue;
+            }
+            let is_document = control_type == UIA_DocumentControlTypeId.0;
+            let score = scroll_candidate_score(area, is_document, direction_matches);
+            tracing::debug!(
+                target: "scroll",
+                "scroll candidate {i} in 0x{hwnd:x}: control_type={control_type} class={class_name:?} area={area} direction_matches={direction_matches} document={is_document} score={score}"
+            );
+            if best
+                .as_ref()
+                .map_or(true, |(_, _, best_score, _, _, _)| score > *best_score)
+            {
+                best = Some((
+                    scroll,
+                    elem,
+                    score,
+                    control_type,
+                    class_name,
+                    direction_matches,
+                ));
+            }
+        }
+        tracing::debug!(
+            target: "scroll",
+            "window scroll scan of 0x{hwnd:x}: scanned={n} pattern_candidates={pattern_candidates}"
+        );
+        let (scroll, _element, _, control_type, class_name, direction_matches) = match best {
+            Some(candidate) => candidate,
+            None => {
+                tracing::debug!(
+                    target: "scroll",
+                    "no directionally-scrollable descendant of 0x{hwnd:x} (scanned {n} elems)"
+                );
+                return Miss;
+            }
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Timeout;
+        }
+        let (horizontal_amount, vertical_amount) =
+            match crate::uia::scroll::scroll_amount_pair(direction, by) {
+                Ok(amounts) => amounts,
+                Err(_) => return ScanUnavailable,
+            };
+        tracing::debug!(
+            target: "scroll",
+            "activating selected window scroll candidate in 0x{hwnd:x}: control_type={control_type} class={class_name:?} direction_matches={direction_matches} amount={amount} by={by:?} direction={direction:?}"
+        );
+        // ScrollPattern is not one of the activation patterns guarded by the
+        // foreground-steal bypass. Disabling a XAML host makes RichEdit document
+        // providers reject Scroll with 0x80131509, while the unshielded UIA call
+        // remains in the background (verified by foreground polling). Keep this
+        // path aligned with the proven element-token scroll route.
+        for scroll_index in 0..amount.max(1) {
+            if cancelled.load(Ordering::Acquire) {
+                return Timeout;
+            }
+            if let Err(error) = scroll.Scroll(horizontal_amount, vertical_amount) {
+                tracing::debug!(
+                    target: "scroll",
+                    "selected window scroll candidate in 0x{hwnd:x} failed at iteration {scroll_index}: {error:?}"
+                );
+                return ActivationUnavailable;
+            }
+        }
+        Scrolled
+    }
+}
+
 pub(crate) fn try_invoke_in_window_at_point(hwnd: isize, sx: i32, sy: i32) -> PointInvokeOutcome {
     PointInvokeOutcome::from_worker(run_uia_with_deadline_cancelable(
         "window hit-test invoke",
@@ -411,11 +708,15 @@ fn try_invoke_in_window_at_point_unbounded(
             if sx < rect.left || sx > rect.right || sy < rect.top || sy > rect.bottom {
                 continue;
             }
-            // Accept elements that support EITHER InvokePattern OR
-            // ExpandCollapsePattern. Qt menu-bar items advertise both —
-            // Invoke does nothing on them, only Expand opens the submenu.
-            // (See FreeCAD finding 2026-05-21: clicking File menu via Invoke
-            // returned ✅ but the menu never opened.)
+            // Accept elements that support a coord-independent activation
+            // pattern. Qt menu-bar items advertise both Invoke and
+            // ExpandCollapse — Invoke does nothing on them, only Expand opens
+            // the submenu. (See FreeCAD finding 2026-05-21: clicking File menu
+            // via Invoke returned ✅ but the menu never opened.) XAML toolbars
+            // commonly expose TogglePattern instead of InvokePattern (Paint's
+            // Pencil), while radio buttons and selectable rows expose
+            // SelectionItemPattern; missing those made an exact pixel hit fall
+            // through to PostMessage, which XAML then ignored.
             let has_invoke =
                 match point_pattern_available(elem.GetCurrentPattern(UIA_InvokePatternId)) {
                     Ok(available) => available,
@@ -428,7 +729,17 @@ fn try_invoke_in_window_at_point_unbounded(
                     Ok(available) => available,
                     Err(outcome) => return outcome,
                 };
-            if !has_invoke && !has_expand {
+            let has_toggle =
+                match point_pattern_available(elem.GetCurrentPattern(UIA_TogglePatternId)) {
+                    Ok(available) => available,
+                    Err(outcome) => return outcome,
+                };
+            let has_selection =
+                match point_pattern_available(elem.GetCurrentPattern(UIA_SelectionItemPatternId)) {
+                    Ok(available) => available,
+                    Err(outcome) => return outcome,
+                };
+            if !has_invoke && !has_expand && !has_toggle && !has_selection {
                 continue;
             }
             // For coordinate-addressed clicks, only accept elements whose
@@ -463,7 +774,7 @@ fn try_invoke_in_window_at_point_unbounded(
             None => {
                 tracing::debug!(
                     target: "click",
-                    "no Invoke/ExpandCollapse descendant of 0x{hwnd:x} contains screen ({sx},{sy}) (scanned {n} elems)"
+                    "no activation-pattern descendant of 0x{hwnd:x} contains screen ({sx},{sy}) (scanned {n} elems)"
                 );
                 return Miss;
             }
@@ -511,24 +822,45 @@ fn try_invoke_in_window_at_point_unbounded(
                 }
                 return Unavailable;
             }
-            let pattern = match winner.GetCurrentPattern(UIA_InvokePatternId) {
-                Ok(p) => p,
-                Err(_) => return Unavailable,
-            };
-            let inv: IUIAutomationInvokePattern = match pattern.cast() {
-                Ok(i) => i,
-                Err(_) => return Unavailable,
-            };
-            if cancelled.load(Ordering::Acquire) {
-                return Timeout;
-            }
-            match inv.Invoke() {
-                Ok(()) => Invoked,
-                Err(e) => {
-                    tracing::debug!(target: "click", "UIA Invoke (windowed) at ({sx},{sy}) failed: {e}");
-                    Unavailable
+            if let Ok(pattern) = winner.GetCurrentPattern(UIA_InvokePatternId) {
+                if let Ok(inv) = pattern.cast::<IUIAutomationInvokePattern>() {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Timeout;
+                    }
+                    return match inv.Invoke() {
+                        Ok(()) => Invoked,
+                        Err(e) => {
+                            tracing::debug!(target: "click", "UIA Invoke (windowed) at ({sx},{sy}) failed: {e}");
+                            Unavailable
+                        }
+                    };
                 }
             }
+            if let Ok(pattern) = winner.GetCurrentPattern(UIA_TogglePatternId) {
+                if let Ok(toggle) = pattern.cast::<IUIAutomationTogglePattern>() {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Timeout;
+                    }
+                    return if toggle.Toggle().is_ok() {
+                        Invoked
+                    } else {
+                        Unavailable
+                    };
+                }
+            }
+            if let Ok(pattern) = winner.GetCurrentPattern(UIA_SelectionItemPatternId) {
+                if let Ok(selection) = pattern.cast::<IUIAutomationSelectionItemPattern>() {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Timeout;
+                    }
+                    return if selection.Select().is_ok() {
+                        Invoked
+                    } else {
+                        Unavailable
+                    };
+                }
+            }
+            Unavailable
         })
     }
 }
@@ -1298,6 +1630,70 @@ mod tests {
                 Err(PointInvokeOutcome::Unavailable),
             );
         }
+    }
+
+    #[test]
+    fn scroll_candidate_score_prefers_directionally_viable_surfaces() {
+        let chrome_area = 35_088;
+        let viewer_area = 28_686;
+        assert!(
+            scroll_candidate_score(viewer_area, false, true)
+                > scroll_candidate_score(chrome_area, false, false),
+            "Notepad's vertically scrollable ScrollViewer must outrank its wider non-vertical tab ListView"
+        );
+        assert!(
+            scroll_candidate_score(viewer_area, false, true)
+                > scroll_candidate_score(chrome_area * 4, true, false),
+            "directional viability is the primary signal even before document preference"
+        );
+        assert!(
+            scroll_candidate_score(100, true, true) > scroll_candidate_score(100, false, true),
+            "document content wins among otherwise equivalent viable surfaces"
+        );
+    }
+
+    #[test]
+    fn clipped_rect_area_clips_candidates_to_the_host_window() {
+        let host = RECT {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 500,
+        };
+        let clipped = RECT {
+            left: 0,
+            top: 250,
+            right: 300,
+            bottom: 700,
+        };
+        assert_eq!(clipped_rect_area(clipped, host), 200 * 250);
+        let outside = RECT {
+            left: 600,
+            top: 600,
+            right: 700,
+            bottom: 700,
+        };
+        assert_eq!(clipped_rect_area(outside, host), 0);
+    }
+
+    #[test]
+    fn window_scroll_worker_errors_preserve_pre_input_fallbacks() {
+        assert_eq!(
+            WindowScrollOutcome::from_worker(Ok(WindowScrollOutcome::Miss)),
+            WindowScrollOutcome::Miss
+        );
+        assert_eq!(
+            WindowScrollOutcome::from_worker(Err(UiaDeadlineError::Busy)),
+            WindowScrollOutcome::Busy
+        );
+        assert_eq!(
+            WindowScrollOutcome::from_worker(Err(UiaDeadlineError::Unavailable)),
+            WindowScrollOutcome::ScanUnavailable
+        );
+        assert_eq!(
+            WindowScrollOutcome::from_worker(Err(UiaDeadlineError::Timeout)),
+            WindowScrollOutcome::Timeout
+        );
     }
 
     #[test]

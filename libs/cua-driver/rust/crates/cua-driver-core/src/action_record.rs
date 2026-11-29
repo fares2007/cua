@@ -798,6 +798,7 @@ fn transport_from_legacy(
             }
         }
         "uia" if tool_name == "scroll" => ActionTransport::WindowsUiaScroll,
+        "uia_value_newline" => ActionTransport::WindowsUiaValue,
         "uia" | "uia_accelerator" | "uia_menu_expansion" => ActionTransport::WindowsUiaInvoke,
         "uia_expand_collapse" => ActionTransport::WindowsUiaExpandCollapse,
         "msaa" => ActionTransport::WindowsMsaaAction,

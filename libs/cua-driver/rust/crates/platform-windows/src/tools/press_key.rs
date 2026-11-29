@@ -309,6 +309,52 @@ impl Tool for PressKeyTool {
                 Err(e) => return ToolResult::error(format!("UIA focus task failed: {e}")),
             }
         }
+        // XAML documents ignore posted VK_RETURN even after UIA focus. For an
+        // editable UIA Document, use type_text's accessibility-write model:
+        // append one newline at the document end and verify read-back.
+        let plain_return =
+            mods.is_empty() && matches!(key.to_lowercase().as_str(), "enter" | "return");
+        if plain_return
+            && elem_idx.is_some()
+            && delivery.is_background()
+            && !use_foreground_delivery
+            && !px_focus
+        {
+            let newline_outcome = tokio::task::spawn_blocking({
+                let admitted = admitted.clone();
+                move || try_uia_document_newline(&admitted, hwnd)
+            })
+            .await
+            .unwrap_or(UiaNewlineOutcome::NotApplicable);
+            match newline_outcome {
+                UiaNewlineOutcome::Inserted => {
+                    return ToolResult::text(format!(
+                        "✅ Inserted and verified a newline at the document end on pid {raw_pid} through UIA ValuePattern (background return)."
+                    ))
+                    .with_structured(json!({
+                        "path": "uia_value_newline",
+                        "key": key,
+                        "verified": true,
+                        "effect": "confirmed",
+                        "insertion": "document_end",
+                        "route": "accessibility"
+                    }));
+                }
+                UiaNewlineOutcome::WriteAmbiguous(stage) => {
+                    return ToolResult::error(format!(
+                        "UIA newline insertion became unverifiable at {stage}. No other input route was used because the write may already have been applied; inspect the document before retrying."
+                    ))
+                    .with_structured(json!({
+                        "code": "effect_unverifiable",
+                        "effect": "unverifiable",
+                        "path": "uia_value_newline",
+                        "stage": stage,
+                        "verified": false
+                    }));
+                }
+                UiaNewlineOutcome::NotApplicable => {}
+            }
+        }
         let key_display = key.clone();
         // Foreground: send_key_synthesized takes the SetForegroundWindow path.
         // Skipped when px-focus already fronted/clicked the target — the key then
@@ -386,4 +432,82 @@ impl Tool for PressKeyTool {
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiaNewlineOutcome {
+    NotApplicable,
+    Inserted,
+    WriteAmbiguous(&'static str),
+}
+
+/// Narrow background Enter substitution for editable UIA Documents. Posted
+/// VK_RETURN is dropped by XAML documents; ValuePattern has no caret insertion
+/// API, so this route is explicitly an end-of-document newline append, matching
+/// type_text's documented background insertion model.
+fn try_uia_document_newline(
+    admitted: &Option<crate::uia::snapshot::RetainedElement>,
+    hwnd: u64,
+) -> UiaNewlineOutcome {
+    use std::mem::ManuallyDrop;
+    use windows::core::{Interface, BSTR};
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationElement, IUIAutomationValuePattern, UIA_DocumentControlTypeId,
+        UIA_ValuePatternId,
+    };
+    let Some(element) = admitted.as_ref().filter(|element| element.is_uia()) else {
+        return UiaNewlineOutcome::NotApplicable;
+    };
+    if element.as_ptr() == 0 {
+        return UiaNewlineOutcome::NotApplicable;
+    }
+    let elem =
+        ManuallyDrop::new(unsafe { IUIAutomationElement::from_raw(element.as_ptr() as *mut _) });
+    unsafe {
+        if elem
+            .CurrentControlType()
+            .map(|control_type| control_type != UIA_DocumentControlTypeId)
+            .unwrap_or(true)
+        {
+            return UiaNewlineOutcome::NotApplicable;
+        }
+        let value_object = match elem.GetCurrentPattern(UIA_ValuePatternId) {
+            Ok(pattern) => pattern,
+            Err(_) => return UiaNewlineOutcome::NotApplicable,
+        };
+        let value = match value_object.cast::<IUIAutomationValuePattern>() {
+            Ok(pattern) => pattern,
+            Err(_) => return UiaNewlineOutcome::NotApplicable,
+        };
+        if value
+            .CurrentIsReadOnly()
+            .map(|read_only| read_only.as_bool())
+            .unwrap_or(true)
+        {
+            return UiaNewlineOutcome::NotApplicable;
+        }
+        let current = match value.CurrentValue() {
+            Ok(current) => current.to_string(),
+            Err(_) => return UiaNewlineOutcome::NotApplicable,
+        };
+        let inserted = format!("{current}\n");
+        let write = crate::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || {
+            value
+                .SetValue(&BSTR::from(inserted.as_str()))
+                .map_err(|_| "set_value")?;
+            let actual = value.CurrentValue().map_err(|_| "read_back")?;
+            if normalize_newlines(&actual.to_string()) != normalize_newlines(&inserted) {
+                return Err("read_back_mismatch");
+            }
+            Ok(())
+        });
+        match write {
+            Ok(()) => UiaNewlineOutcome::Inserted,
+            Err(stage) => UiaNewlineOutcome::WriteAmbiguous(stage),
+        }
+    }
+}
+
+fn normalize_newlines(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
 }

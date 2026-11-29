@@ -63,7 +63,7 @@ fn finish_pixel_uia_attempt(
         PointInvokeOutcome::Invoked => {
             return Some(
                 ToolResult::text(format!(
-                    "✅ Performed UIA Invoke at ({sx},{sy}) for pid {pid}."
+                    "✅ Performed UIA activation at ({sx},{sy}) for pid {pid}."
                 ))
                 .with_structured(json!({
                     "path": "ax", "verified": false, "effect": "unverifiable"
@@ -179,8 +179,8 @@ impl Tool for ClickTool {
                 - `x`, `y` (window-local screenshot pixels, top-left origin of the PNG \
                 returned by `get_window_state`). On `delivery_mode:\"background\"` (the \
                 default), cua-driver FIRST does a UIA hit-test at the resolved \
-                screen position: if the deepest invokable element under that point exposes \
-                `InvokePattern`, it's invoked through the accessibility channel — same \
+                screen position: if the deepest coord-independent element under that point exposes an \
+                activation pattern (Invoke, Toggle, SelectionItem, or ExpandCollapse), it's activated through the accessibility channel — same \
                 background-safe path as the `element_token` mode, no foreground swap, no \
                 visible flash. **This makes pixel clicks on UWP / WinUI3 / Win11 packaged \
                 apps work flash-free out of the box** — agents should default to \
