@@ -403,6 +403,7 @@ use super::{
     list_apps::ListAppsTool,
     list_windows::ListWindowsTool,
     move_cursor::MoveCursorTool,
+    observe::ObservedActionTool,
     press_key::PressKeyTool,
     right_click::RightClickTool,
     scroll::ScrollTool,
@@ -1373,21 +1374,30 @@ pub fn build_registry_with_provider(
     r.register(Box::new(InvokeMenuTool));
     r.register(Box::new(DebugWindowInfoTool));
     r.register(pid_window_guarded(
-        ClickTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            ClickTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        DoubleClickTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            DoubleClickTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        RightClickTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            RightClickTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
@@ -1397,33 +1407,48 @@ pub fn build_registry_with_provider(
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        TypeTextTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            TypeTextTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        PressKeyTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            PressKeyTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        HotkeyTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            HotkeyTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        SetValueTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            SetValueTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        ScrollTool {
-            state: state.clone(),
-        },
+        ObservedActionTool::new(
+            ScrollTool {
+                state: state.clone(),
+            },
+            state.clone(),
+        ),
         &pid_window_candidates,
     ));
     cua_driver_core::clipboard::register_clipboard_tools(

@@ -51,6 +51,8 @@ mod list_windows;
 #[cfg(target_os = "windows")]
 mod move_cursor;
 #[cfg(target_os = "windows")]
+mod observe;
+#[cfg(target_os = "windows")]
 pub(crate) mod page;
 #[cfg(target_os = "windows")]
 mod press_key;

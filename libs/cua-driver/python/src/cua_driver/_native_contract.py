@@ -1256,6 +1256,155 @@ class _UniffiFfiConverterTypeActionNextCall(_UniffiConverterRustBuffer):
 
 
 
+class ActionObservationEffect(enum.Enum):
+    """
+    What a bounded before/after accessibility-tree comparison observed. This is
+    observational evidence only: it is deliberately separate from the action's
+    confirmation `effect`, so `unknown` can never be read as success.
+"""
+
+    CHANGED = 0
+
+    UNCHANGED = 1
+
+    UNKNOWN = 2
+
+
+
+class _UniffiFfiConverterTypeActionObservationEffect(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ActionObservationEffect.CHANGED
+        if variant == 2:
+            return ActionObservationEffect.UNCHANGED
+        if variant == 3:
+            return ActionObservationEffect.UNKNOWN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == ActionObservationEffect.CHANGED:
+            return
+        if value == ActionObservationEffect.UNCHANGED:
+            return
+        if value == ActionObservationEffect.UNKNOWN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == ActionObservationEffect.CHANGED:
+            buf.write_i32(1)
+        if value == ActionObservationEffect.UNCHANGED:
+            buf.write_i32(2)
+        if value == ActionObservationEffect.UNKNOWN:
+            buf.write_i32(3)
+
+
+
+class _UniffiFfiConverterBoolean:
+    @classmethod
+    def check_lower(cls, value):
+        return not not value
+
+    @classmethod
+    def lower(cls, value):
+        return 1 if value else 0
+
+    @staticmethod
+    def lift(value):
+        return value != 0
+
+    @classmethod
+    def read(cls, buf):
+        return cls.lift(buf.read_u8())
+
+    @classmethod
+    def write(cls, value, buf):
+        buf.write_u8(value)
+
+@dataclass
+class ActionObservation:
+    """
+    The compact result of an action's optional `observe:true` read.
+"""
+    def __init__(self, *, effect:ActionObservationEffect, diff:str, added:int, changed:int, removed:int, diff_truncated:bool, partial:bool, reason:typing.Optional[str]):
+        self.effect = effect
+        self.diff = diff
+        self.added = added
+        self.changed = changed
+        self.removed = removed
+        self.diff_truncated = diff_truncated
+        self.partial = partial
+        self.reason = reason
+
+
+
+
+    def __str__(self):
+        return "ActionObservation(effect={}, diff={}, added={}, changed={}, removed={}, diff_truncated={}, partial={}, reason={})".format(self.effect, self.diff, self.added, self.changed, self.removed, self.diff_truncated, self.partial, self.reason)
+    def __eq__(self, other):
+        if self.effect != other.effect:
+            return False
+        if self.diff != other.diff:
+            return False
+        if self.added != other.added:
+            return False
+        if self.changed != other.changed:
+            return False
+        if self.removed != other.removed:
+            return False
+        if self.diff_truncated != other.diff_truncated:
+            return False
+        if self.partial != other.partial:
+            return False
+        if self.reason != other.reason:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeActionObservation(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ActionObservation(
+            effect=_UniffiFfiConverterTypeActionObservationEffect.read(buf),
+            diff=_UniffiFfiConverterString.read(buf),
+            added=_UniffiFfiConverterUInt32.read(buf),
+            changed=_UniffiFfiConverterUInt32.read(buf),
+            removed=_UniffiFfiConverterUInt32.read(buf),
+            diff_truncated=_UniffiFfiConverterBoolean.read(buf),
+            partial=_UniffiFfiConverterBoolean.read(buf),
+            reason=_UniffiFfiConverterOptionalString.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeActionObservationEffect.check_lower(value.effect)
+        _UniffiFfiConverterString.check_lower(value.diff)
+        _UniffiFfiConverterUInt32.check_lower(value.added)
+        _UniffiFfiConverterUInt32.check_lower(value.changed)
+        _UniffiFfiConverterUInt32.check_lower(value.removed)
+        _UniffiFfiConverterBoolean.check_lower(value.diff_truncated)
+        _UniffiFfiConverterBoolean.check_lower(value.partial)
+        _UniffiFfiConverterOptionalString.check_lower(value.reason)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeActionObservationEffect.write(value.effect, buf)
+        _UniffiFfiConverterString.write(value.diff, buf)
+        _UniffiFfiConverterUInt32.write(value.added, buf)
+        _UniffiFfiConverterUInt32.write(value.changed, buf)
+        _UniffiFfiConverterUInt32.write(value.removed, buf)
+        _UniffiFfiConverterBoolean.write(value.diff_truncated, buf)
+        _UniffiFfiConverterBoolean.write(value.partial, buf)
+        _UniffiFfiConverterOptionalString.write(value.reason, buf)
+
+
+
+
+
+
 class ActionEffect(enum.Enum):
 
     CONFIRMED = 0
@@ -1535,9 +1684,34 @@ class _UniffiFfiConverterOptionalTypeActionNextCall(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterOptionalTypeActionObservation(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeActionObservation.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeActionObservation.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeActionObservation.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 @dataclass
 class ActionResult:
-    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str]):
+    def __init__(self, *, effect:ActionEffect, route:ActionRoute, delivery:typing.Optional[ActionDelivery], evidence:typing.Optional[typing.List[ActionEvidence]], escalation:typing.Optional[ActionEscalation], summary:typing.Optional[str], error:typing.Optional[ActionError], hint:typing.Optional[str], next_call:typing.Optional[ActionNextCall], fast_path:typing.Optional[str], observe:typing.Optional[ActionObservation]):
         self.effect = effect
         self.route = route
         self.delivery = delivery
@@ -1548,12 +1722,13 @@ class ActionResult:
         self.hint = hint
         self.next_call = next_call
         self.fast_path = fast_path
+        self.observe = observe
 
 
 
 
     def __str__(self):
-        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, hint={}, next_call={}, fast_path={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.hint, self.next_call, self.fast_path)
+        return "ActionResult(effect={}, route={}, delivery={}, evidence={}, escalation={}, summary={}, error={}, hint={}, next_call={}, fast_path={}, observe={})".format(self.effect, self.route, self.delivery, self.evidence, self.escalation, self.summary, self.error, self.hint, self.next_call, self.fast_path, self.observe)
     def __eq__(self, other):
         if self.effect != other.effect:
             return False
@@ -1575,6 +1750,8 @@ class ActionResult:
             return False
         if self.fast_path != other.fast_path:
             return False
+        if self.observe != other.observe:
+            return False
         return True
 
 class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
@@ -1591,6 +1768,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
             hint=_UniffiFfiConverterOptionalString.read(buf),
             next_call=_UniffiFfiConverterOptionalTypeActionNextCall.read(buf),
             fast_path=_UniffiFfiConverterOptionalString.read(buf),
+            observe=_UniffiFfiConverterOptionalTypeActionObservation.read(buf),
         )
 
     @staticmethod
@@ -1605,6 +1783,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.hint)
         _UniffiFfiConverterOptionalTypeActionNextCall.check_lower(value.next_call)
         _UniffiFfiConverterOptionalString.check_lower(value.fast_path)
+        _UniffiFfiConverterOptionalTypeActionObservation.check_lower(value.observe)
 
     @staticmethod
     def write(value, buf):
@@ -1618,27 +1797,7 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
         _UniffiFfiConverterOptionalString.write(value.fast_path, buf)
-
-class _UniffiFfiConverterBoolean:
-    @classmethod
-    def check_lower(cls, value):
-        return not not value
-
-    @classmethod
-    def lower(cls, value):
-        return 1 if value else 0
-
-    @staticmethod
-    def lift(value):
-        return value != 0
-
-    @classmethod
-    def read(cls, buf):
-        return cls.lift(buf.read_u8())
-
-    @classmethod
-    def write(cls, value, buf):
-        buf.write_u8(value)
+        _UniffiFfiConverterOptionalTypeActionObservation.write(value.observe, buf)
 
 @dataclass
 class AppInfo:
@@ -9014,6 +9173,7 @@ __all__ = [
     "ActionEscalationTarget",
     "ActionEscalationReason",
     "ActionEvidenceKind",
+    "ActionObservationEffect",
     "ActionEffect",
     "ActionRoute",
     "ActionTarget",
@@ -9045,6 +9205,7 @@ __all__ = [
     "ActionEscalation",
     "ActionEvidence",
     "ActionNextCall",
+    "ActionObservation",
     "ActionResult",
     "AppInfo",
     "BoundsExpectation",

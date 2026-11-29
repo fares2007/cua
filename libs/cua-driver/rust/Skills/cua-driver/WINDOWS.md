@@ -533,6 +533,44 @@ Do not assume the window array is populated immediately on a cold launch.
   the action result reports the route, not the task outcome. Only
   the re-snapshot tells you if the state changed.
 
+### Cheap action observation (`observe:true`)
+
+Windows `click`, `double_click`, `right_click`, `type_text`, `set_value`,
+`scroll`, `press_key`, and `hotkey` accept optional `observe:true`. The driver
+then takes one bounded tree-only read immediately before the action and one
+about 120 ms after it (at most 250 elements each, no screenshot), compares the
+rows, and adds a compact `observe` object to the action result:
+
+```json
+{
+  "effect": "changed",
+  "diff": "1 added, 0 changed, 0 removed\n+ [17] Tab \"Document 2\"",
+  "added": 1,
+  "changed": 0,
+  "removed": 0,
+  "diff_truncated": false,
+  "partial": false
+}
+```
+
+The nested `observe.effect` is only the visible tree comparison. It is not the
+action confirmation effect and is never proof that the user's intent happened:
+the existing top-level action `effect` remains authoritative for delivery and
+readback. `unchanged` means the compared complete bounded trees were identical;
+`unknown` means no trustworthy comparison was available (no exact target
+window, an empty/degraded read, an oversize diff, or a partial tree whose rows
+were unchanged). If either read was truncated but a difference was visible in
+the walked prefix, the result is `changed` with `partial:true`. The diff is
+capped at 1600 bytes and never contains the full tree.
+
+Observation reads are internal. They publish no snapshot or capture id and do
+not retire `element_token` or `element_index` targets. Use `observe:true` when
+the very next decision depends on whether the window visibly changed, especially
+after `effect:"unverifiable"`. Use `verify_state` for task postconditions and a
+fresh `get_window_state` when you need full state, screenshots, or new element
+targets. A desktop-wide coordinate action may have no unique target window; its
+observation is `unknown` with `target_unresolved`.
+
 ## Click semantics on Windows
 
 Two click addressing modes, both gated by `pid`:

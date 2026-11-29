@@ -3854,6 +3854,19 @@ fn publish_action_result(result: &mut ToolResult) -> Result<(), String> {
         Content::Text { text, .. } if !text.trim().is_empty() => Some(text.clone()),
         _ => None,
     });
+    // Platform producers attach the optional before/after observation to
+    // their legacy structured payload. Carry it through the closed public
+    // projection only in its typed contract form; the rest of the legacy
+    // payload remains deliberately narrowed away.
+    if let Some(observe) = result
+        .structured_content
+        .as_ref()
+        .and_then(|structured| structured.get("observe"))
+        .cloned()
+    {
+        public.observe = serde_json::from_value(observe)
+            .map_err(|error| format!("invalid action observation: {error}"))?;
+    }
     public
         .validate_invariants()
         .map_err(|error| format!("invalid public projection: {error}"))?;
@@ -7415,6 +7428,37 @@ resources:
             "Sent, effect not verified: Performed AXPress on [2] AXButton \"\"."
         );
         assert_eq!(structured["summary"].as_str(), Some(text));
+    }
+
+    #[test]
+    fn typed_action_observation_survives_the_public_projection() {
+        let result = published_click(
+            "✅ Clicked [2].\nobserve: changed (1 added, 0 changed, 0 removed)",
+            serde_json::json!({
+                "path": "ax",
+                "verified": false,
+                "effect": "unverifiable",
+                "observe": {
+                    "effect": "changed",
+                    "diff": "1 added, 0 changed, 0 removed\n+ [3] Button \"New tab\"",
+                    "added": 1,
+                    "changed": 0,
+                    "removed": 0,
+                    "diff_truncated": false,
+                    "partial": false
+                }
+            }),
+        );
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["effect"], "unverifiable");
+        assert_eq!(structured["observe"]["effect"], "changed");
+        assert_eq!(structured["observe"]["added"], 1);
+        assert!(structured["observe"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("New tab"));
+        cua_driver_contract::validate_success_output("click", structured.clone())
+            .expect("observed action must satisfy the public contract");
     }
 
     #[test]

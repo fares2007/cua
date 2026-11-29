@@ -406,6 +406,127 @@ const FfiConverterTypeActionNextCall = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * What a bounded before/after accessibility-tree comparison observed. This is
+ * observational evidence only: it is deliberately separate from the action's
+ * confirmation `effect`, so `unknown` can never be read as success.
+ */
+export enum ActionObservationEffect {
+    Changed,
+    Unchanged,
+    Unknown
+}
+
+const FfiConverterTypeActionObservationEffect = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = ActionObservationEffect;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return ActionObservationEffect.Changed;
+                case 2: return ActionObservationEffect.Unchanged;
+                case 3: return ActionObservationEffect.Unknown;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case ActionObservationEffect.Changed: return ordinalConverter.write(1, into);
+                case ActionObservationEffect.Unchanged: return ordinalConverter.write(2, into);
+                case ActionObservationEffect.Unknown: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * The compact result of an action's optional `observe:true` read.
+ */
+export type ActionObservation = {
+    effect: ActionObservationEffect,
+    /**
+     * Capped structural diff summary (`+` added, `~` changed, `-` removed),
+     * never the full tree. Empty when no trustworthy comparison was available.
+     */
+    diff: string,
+    added: number,
+    changed: number,
+    removed: number,
+    /**
+     * The diff summary itself was clipped to its documented byte cap.
+     */
+    diffTruncated: boolean,
+    /**
+     * One or both tree reads were bounded or degraded, so an empty diff is
+     * reported as `unknown` rather than `unchanged`.
+     */
+    partial: boolean,
+    /**
+     * Why the observation is `unknown`, when it is.
+     */
+    reason?: string
+}
+
+/**
+ * Generated factory for {@link ActionObservation} record objects.
+ */
+export const ActionObservation = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<ActionObservation, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<ActionObservation>,
+    });
+})();
+
+const FfiConverterTypeActionObservation = (() => {
+    type TypeName = ActionObservation;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                effect: FfiConverterTypeActionObservationEffect.read(from),
+                diff: FfiConverterString.read(from),
+                added: FfiConverterUInt32.read(from),
+                changed: FfiConverterUInt32.read(from),
+                removed: FfiConverterUInt32.read(from),
+                diffTruncated: FfiConverterBool.read(from),
+                partial: FfiConverterBool.read(from),
+                reason: FfiConverterOptionalString.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterTypeActionObservationEffect.write(value.effect, into);
+            FfiConverterString.write(value.diff, into);
+            FfiConverterUInt32.write(value.added, into);
+            FfiConverterUInt32.write(value.changed, into);
+            FfiConverterUInt32.write(value.removed, into);
+            FfiConverterBool.write(value.diffTruncated, into);
+            FfiConverterBool.write(value.partial, into);
+            FfiConverterOptionalString.write(value.reason, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterTypeActionObservationEffect.allocationSize(value.effect) +
+             FfiConverterString.allocationSize(value.diff) +
+             FfiConverterUInt32.allocationSize(value.added) +
+             FfiConverterUInt32.allocationSize(value.changed) +
+             FfiConverterUInt32.allocationSize(value.removed) +
+             FfiConverterBool.allocationSize(value.diffTruncated) +
+             FfiConverterBool.allocationSize(value.partial) +
+             FfiConverterOptionalString.allocationSize(value.reason);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export enum ActionEffect {
     Confirmed,
     Partial,
@@ -521,7 +642,13 @@ export type ActionResult = {
      * JSON object. Absent when the flag is off, so default results are
      * unchanged.
      */
-    fastPath?: string
+    fastPath?: string,
+    /**
+     * Present only when the caller passed `observe:true` on a supporting
+     * platform action. The nested `effect` is the observed tree comparison,
+     * not confirmation that the action achieved the caller's intent.
+     */
+    observe?: ActionObservation
 }
 
 /**
@@ -554,7 +681,8 @@ const FfiConverterTypeActionResult = (() => {
                 error: FfiConverterOptionalTypeActionError.read(from),
                 hint: FfiConverterOptionalString.read(from),
                 nextCall: FfiConverterOptionalTypeActionNextCall.read(from),
-                fastPath: FfiConverterOptionalString.read(from)
+                fastPath: FfiConverterOptionalString.read(from),
+                observe: FfiConverterOptionalTypeActionObservation.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -568,6 +696,7 @@ const FfiConverterTypeActionResult = (() => {
             FfiConverterOptionalString.write(value.hint, into);
             FfiConverterOptionalTypeActionNextCall.write(value.nextCall, into);
             FfiConverterOptionalString.write(value.fastPath, into);
+            FfiConverterOptionalTypeActionObservation.write(value.observe, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterTypeActionEffect.allocationSize(value.effect) +
@@ -579,7 +708,8 @@ const FfiConverterTypeActionResult = (() => {
              FfiConverterOptionalTypeActionError.allocationSize(value.error) +
              FfiConverterOptionalString.allocationSize(value.hint) +
              FfiConverterOptionalTypeActionNextCall.allocationSize(value.nextCall) +
-             FfiConverterOptionalString.allocationSize(value.fastPath);
+             FfiConverterOptionalString.allocationSize(value.fastPath) +
+             FfiConverterOptionalTypeActionObservation.allocationSize(value.observe);
 
         }
     };
@@ -6919,6 +7049,9 @@ const FfiConverterOptionalTypeActionError = new FfiConverterOptional(FfiConverte
 // FfiConverter for ActionNextCall | undefined
 const FfiConverterOptionalTypeActionNextCall = new FfiConverterOptional(FfiConverterTypeActionNextCall);
 
+// FfiConverter for ActionObservation | undefined
+const FfiConverterOptionalTypeActionObservation = new FfiConverterOptional(FfiConverterTypeActionObservation);
+
 // FfiConverter for number | undefined
 const FfiConverterOptionalFloat64 = new FfiConverterOptional(FfiConverterFloat64);
 
@@ -7095,6 +7228,8 @@ export default Object.freeze({
     FfiConverterTypeActionEvidence,
     FfiConverterTypeActionEvidenceKind,
     FfiConverterTypeActionNextCall,
+    FfiConverterTypeActionObservation,
+    FfiConverterTypeActionObservationEffect,
     FfiConverterTypeActionResult,
     FfiConverterTypeActionRoute,
     FfiConverterTypeActionTarget,
