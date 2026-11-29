@@ -155,6 +155,54 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
+/// What one foreground input transaction did with the user's foreground
+/// window. `duration_ms` measures the time the confirmed target held the
+/// foreground, not the restoration wait that follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusBorrowReport {
+    pub borrowed: bool,
+    pub duration_ms: u64,
+    pub previous_foreground_restored: bool,
+    pub target_was_already_foreground: bool,
+}
+
+impl FocusBorrowReport {
+    fn no_borrow() -> Self {
+        Self {
+            borrowed: false,
+            duration_ms: 0,
+            previous_foreground_restored: true,
+            target_was_already_foreground: true,
+        }
+    }
+
+    pub fn structured_fields(self) -> serde_json::Value {
+        serde_json::json!({
+            "focus_borrowed": self.borrowed,
+            "focus_borrowed_ms": self.duration_ms,
+            "foreground_restored": self.previous_foreground_restored,
+            "target_was_already_foreground": self.target_was_already_foreground,
+        })
+    }
+
+    pub fn sentence(self) -> String {
+        if !self.borrowed {
+            return "The target was already foreground; no focus was borrowed.".to_owned();
+        }
+        if self.previous_foreground_restored {
+            format!(
+                "Focus was borrowed for {} ms; the previous foreground window was restored.",
+                self.duration_ms
+            )
+        } else {
+            format!(
+                "Focus was borrowed for {} ms, but restoration of the previous foreground window could not be confirmed.",
+                self.duration_ms
+            )
+        }
+    }
+}
+
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
 /// `PostMessage(WM_CHAR/WM_KEYDOWN)` from the top-level frame to the actual
@@ -542,7 +590,7 @@ pub fn post_key(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
 /// restricted when not driven by user input), and UIPI drops input sent to a
 /// higher-integrity target. Both are detected and reported as errors; no
 /// input is sent to an unconfirmed window.
-pub fn send_key_synthesized(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<()> {
+pub fn send_key_synthesized(hwnd: u64, key: &str, modifiers: &[&str]) -> Result<FocusBorrowReport> {
     send_key_synthesized_after_focus(hwnd, key, modifiers, || Ok(()))
 }
 
@@ -558,7 +606,7 @@ pub fn send_key_synthesized_after_focus(
     key: &str,
     modifiers: &[&str],
     focus: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<FocusBorrowReport> {
     let target = HWND(hwnd as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -607,6 +655,7 @@ pub fn send_key_synthesized_after_focus(
         }
         Ok(())
     })
+    .map(|((), report)| report)
 }
 
 /// Foreground-delivery text entry: the `delivery_mode:"foreground"` rung for
@@ -621,7 +670,7 @@ pub fn send_key_synthesized_after_focus(
 /// of a false success. Required for VCL/LibreOffice document grids and other
 /// targets where PostMessage WM_CHAR is silently dropped.
 /// Attached delivery sends batches of UTF-16 units and keys, each read-confirmed.
-pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
+pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<FocusBorrowReport> {
     send_text_synthesized_after_focus(hwnd, text, || Ok(()))
 }
 
@@ -631,7 +680,7 @@ pub fn send_text_synthesized_after_focus(
     hwnd: u64,
     text: &str,
     focus: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<FocusBorrowReport> {
     send_text_synthesized_paced_after_focus(hwnd, text, type_pacing::DEFAULT_DELAY_MS, focus)
 }
 
@@ -644,7 +693,7 @@ pub fn send_text_synthesized_paced_after_focus(
     text: &str,
     delay_ms: u64,
     focus: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<FocusBorrowReport> {
     let target = HWND(hwnd as *mut _);
     if target.0.is_null() {
         bail!("invalid target hwnd");
@@ -660,7 +709,7 @@ pub fn send_text_synthesized_paced_after_focus(
     // a single Return (the `\r` emits the Enter; the following `\n` is silent).
     let units = text_units(text);
     if units.is_empty() {
-        return Ok(());
+        return Ok(FocusBorrowReport::no_borrow());
     }
     let n = units.len();
 
@@ -758,6 +807,7 @@ pub fn send_text_synthesized_paced_after_focus(
         }
         Ok(())
     })
+    .map(|((), report)| report)
 }
 
 fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
@@ -844,8 +894,9 @@ fn with_confirmed_foreground<T>(
     operation: &str,
     focus: impl FnOnce() -> Result<()>,
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
-) -> Result<T> {
+) -> Result<(T, FocusBorrowReport)> {
     let previous = unsafe { GetForegroundWindow() };
+    let target_was_already_foreground = previous == target;
     let _ = unsafe { crate::input::force_foreground_assisted(target) };
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
@@ -861,6 +912,7 @@ fn with_confirmed_foreground<T>(
             actual.0
         );
     }
+    let borrow_started = Instant::now();
     // Focus and input both need the target's queue to be active, not just
     // the foreground pointer. Confirm it without attaching.
     if !wait_for_thread_activation(target, Duration::from_millis(500)) {
@@ -955,12 +1007,40 @@ fn with_confirmed_foreground<T>(
     if !restores_previous(turn) {
         // Marked even when the target was already in front: a caller that
         // fronted it (browser setup) must not restore its own prior window.
-        return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
+        return match result {
+            Err(error) => Err(ForegroundNotRestored { error, turn }.into()),
+            Ok(_) => Err(anyhow::anyhow!(
+                "input delivery ended in an inconsistent unrestored state; inspect the target before repeating it"
+            )),
+        };
     }
-    if !previous.0.is_null() && previous != target {
+    let duration_ms = if target_was_already_foreground {
+        0
+    } else {
+        u64::try_from(borrow_started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    };
+    let restore_required = !previous.0.is_null() && previous != target;
+    let mut previous_foreground_restored = !restore_required;
+    if restore_required {
         let _ = unsafe { SetForegroundWindow(previous) };
+        previous_foreground_restored =
+            wait_for_exact_foreground(previous, Duration::from_millis(100));
+        if !previous_foreground_restored {
+            // The plain restore is subject to the same foreground lock as the
+            // borrow. Retry through the attached-foreground path once rather
+            // than reporting a restore we did not verify.
+            previous_foreground_restored =
+                unsafe { crate::input::force_foreground_attached(previous) }
+                    || wait_for_exact_foreground(previous, Duration::from_millis(100));
+        }
     }
-    result
+    let report = FocusBorrowReport {
+        borrowed: !target_was_already_foreground,
+        duration_ms,
+        previous_foreground_restored,
+        target_was_already_foreground,
+    };
+    result.map(|value| (value, report))
 }
 
 /// Unassigned virtual key used as a harmless input-drain sentinel (the same

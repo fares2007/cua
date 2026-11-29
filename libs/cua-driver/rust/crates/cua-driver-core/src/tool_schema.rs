@@ -62,6 +62,23 @@ pub fn delivery_mode_schema() -> Value {
     )
 }
 
+/// `allow_foreground_fallback` — a per-call opt-in that lets an omitted
+/// `delivery_mode` escalate to the foreground rung after the background chain
+/// is exhausted. Explicit `delivery_mode:"background"` remains strict and
+/// conflicts with this flag.
+pub fn allow_foreground_fallback_schema_with(description: &str) -> Value {
+    json!({ "type": "boolean", "description": description })
+}
+
+/// `allow_foreground_fallback` with the generic, tool-agnostic blurb.
+pub fn allow_foreground_fallback_schema() -> Value {
+    allow_foreground_fallback_schema_with(
+        "Opt in for this one call to foreground delivery if every background route fails. \
+         The driver restores the prior foreground window and reports how long focus was \
+         borrowed. Never set with delivery_mode:\"background\".",
+    )
+}
+
 /// `modifier` — held modifier keys for a pointer action.
 pub fn modifier_schema() -> Value {
     json!({
@@ -190,6 +207,7 @@ fn shared_param_canonical(name: &str) -> Option<Value> {
     let v = match name {
         "session" => session_schema(),
         "delivery_mode" => delivery_mode_schema(),
+        "allow_foreground_fallback" => allow_foreground_fallback_schema(),
         "modifier" => modifier_schema(),
         "button" => button_schema(),
         "scope" => scope_schema(),

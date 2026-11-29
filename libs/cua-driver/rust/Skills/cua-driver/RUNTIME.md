@@ -49,7 +49,7 @@ Keep one controller per shared desktop. Separate sessions/cursors do not isolate
 
 ## Foreground boundary
 
-`delivery_mode:"foreground"` is a user-visible takeover boundary, not an automatic retry. Use it only when the user already authorized visible control for this workflow or after asking. It can change focus, workspace, or the physical cursor; restoration is best-effort and adapter-dependent.
+`delivery_mode:"foreground"` is a user-visible takeover boundary, not an automatic retry. Use it only when the user already authorized visible control for this workflow or after asking. Windows keyboard tools also accept the narrower per-call `allow_foreground_fallback:true`, which keeps background delivery first and permits foreground only after that route fails; it follows the same authorization boundary. Foreground delivery can change focus, workspace, or the physical cursor; restoration is best-effort and adapter-dependent, although Windows keyboard input reports `focus_borrowed_ms` and whether restoration was confirmed.
 
 If foreground control is not authorized, stop with the driver's refusal instead of silently escalating. Refresh state and do not retry automatically. An authorized desktop target intentionally uses system input, but it still requires the exact display resource to be admitted. A failed window capture is not desktop permission.
 

@@ -69,6 +69,41 @@ impl EventKind {
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
 
+/// Parse and validate the per-call foreground-fallback opt-in. The fallback is
+/// available only when `delivery_mode` was omitted (preferred background): an
+/// explicit strict background call opts out of every foreground escalation,
+/// while explicit foreground is already the foreground rung rather than a
+/// fallback.
+pub fn allow_foreground_fallback_opt_in(
+    args: &Value,
+    delivery: DeliveryMode,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let allow = match args.get("allow_foreground_fallback") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(cua_driver_core::protocol::ToolResult::error(
+                "allow_foreground_fallback must be a boolean.",
+            )
+            .with_structured(serde_json::json!({ "code": "invalid_arguments" })));
+        }
+    };
+    if allow && delivery == DeliveryMode::BackgroundStrict {
+        return Err(cua_driver_core::protocol::ToolResult::error(
+            "allow_foreground_fallback cannot be combined with delivery_mode:\"background\"; \
+             explicit background delivery never borrows foreground.",
+        )
+        .with_structured(serde_json::json!({ "code": "invalid_arguments" })));
+    }
+    Ok(foreground_fallback_permitted(delivery, allow))
+}
+
+/// Pure chain-selection rule for the fallback rung. Only preferred background
+/// may escalate, and only when the caller explicitly opted in on that call.
+pub(crate) fn foreground_fallback_permitted(delivery: DeliveryMode, allow_flag: bool) -> bool {
+    delivery.allows_escalation() && allow_flag
+}
+
 /// JSON-schema fragment for the `delivery_mode` field. Include this in every
 /// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
 /// the macOS surface.
@@ -77,19 +112,22 @@ pub fn delivery_mode_schema() -> Value {
     // builder so it can never drift from the consistency gate, while keeping the
     // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
     cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Input delivery mode. 'background' (default) never swaps foreground: \
-         it routes through UIA Invoke / PostMessage and the window is never \
-         raised. For targets whose input stack silently drops posted events \
+        "Input delivery mode. Omitted means preferred background: use UIA Invoke / \
+         PostMessage first and never front unless the caller separately opts into \
+         a supported foreground fallback. Explicit 'background' is strict: it \
+         never swaps foreground or raises the window and opts out of every \
+         fallback. For targets whose input stack silently drops posted events \
          (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators) \
          the tool returns a structured background_unavailable error rather than \
          fronting. 'foreground' is the explicit escalation: a brief \
          SetForegroundWindow swap + SendInput, restoring the prior foreground \
-         afterward. \
-         IMPORTANT: 'background' is not a hint to weigh — it is the mandatory \
+         afterward and reporting focus-borrow timing on keyboard tools. \
+         IMPORTANT: background is not a hint to weigh — it is the mandatory \
          first attempt. Do NOT pass 'foreground' preemptively because a target \
          'looks like' GTK/Chromium/Electron; the DRIVER decides when background \
          is impossible and tells you so via a background_unavailable error (or a \
-         verified no-op). Only THEN re-issue the same action with 'foreground'. \
+         verified no-op). Only THEN re-issue the same action with 'foreground' \
+         or use a tool's explicit per-call foreground fallback opt-in. \
          The lists above are the driver's detectors, not a checklist for you to \
          front on a guess — fronting up-front needlessly steals the user's focus \
          and is a bug, not a shortcut. Matches the macOS delivery_mode surface.",
@@ -487,5 +525,49 @@ mod tests {
             effect(anyhow::anyhow!("target is occluded by another window")).as_deref(),
             Some("refused")
         );
+    }
+}
+
+#[cfg(test)]
+mod foreground_fallback_tests {
+    use super::{allow_foreground_fallback_opt_in, foreground_fallback_permitted, DeliveryMode};
+    use serde_json::json;
+
+    #[test]
+    fn fallback_is_permitted_only_for_preferred_background_with_opt_in() {
+        assert!(foreground_fallback_permitted(
+            DeliveryMode::BackgroundPreferred,
+            true
+        ));
+        for (mode, allow) in [
+            (DeliveryMode::BackgroundPreferred, false),
+            (DeliveryMode::BackgroundStrict, true),
+            (DeliveryMode::BackgroundStrict, false),
+            (DeliveryMode::Foreground, true),
+            (DeliveryMode::Foreground, false),
+        ] {
+            assert!(
+                !foreground_fallback_permitted(mode, allow),
+                "{mode:?}/{allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_background_conflicts_with_the_fallback_flag() {
+        let result = allow_foreground_fallback_opt_in(
+            &json!({"delivery_mode":"background","allow_foreground_fallback":true}),
+            DeliveryMode::BackgroundStrict,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn non_boolean_fallback_flag_is_invalid() {
+        let result = allow_foreground_fallback_opt_in(
+            &json!({"allow_foreground_fallback":"true"}),
+            DeliveryMode::BackgroundPreferred,
+        );
+        assert!(result.is_err());
     }
 }

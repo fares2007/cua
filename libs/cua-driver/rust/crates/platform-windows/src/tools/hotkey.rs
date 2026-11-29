@@ -24,6 +24,50 @@ fn is_modifier(k: &str) -> bool {
     )
 }
 
+fn accelerator_scan_status_name(
+    status: crate::uia::windows_enum::AcceleratorScanStatus,
+) -> &'static str {
+    match status {
+        crate::uia::windows_enum::AcceleratorScanStatus::Invoked => "invoked",
+        crate::uia::windows_enum::AcceleratorScanStatus::NotFound => "not_found",
+        crate::uia::windows_enum::AcceleratorScanStatus::NoActivationPattern => {
+            "no_activation_pattern"
+        }
+    }
+}
+
+/// The two explicit ways a caller may consent to the XAML chain's final
+/// foreground rung. `allow_fallback` has already been validated so strict
+/// background never reaches this predicate.
+fn xaml_foreground_opt_in(
+    delivery: crate::input::delivery::DeliveryMode,
+    allow_fallback: bool,
+) -> Option<&'static str> {
+    if delivery.is_foreground() {
+        Some("delivery_mode")
+    } else if delivery.allows_escalation() && allow_fallback {
+        Some("allow_foreground_fallback")
+    } else {
+        None
+    }
+}
+
+/// Foreground input is a safe final rung only after the UIA scans completed.
+/// A timed-out or otherwise incomplete scan may still have an activation in
+/// flight on its worker thread; replaying the same chord through SendInput
+/// could then double-fire the command.
+fn xaml_foreground_after_completed_scan(
+    scan_incomplete: bool,
+    delivery: crate::input::delivery::DeliveryMode,
+    allow_fallback: bool,
+) -> Option<&'static str> {
+    if scan_incomplete {
+        None
+    } else {
+        xaml_foreground_opt_in(delivery, allow_fallback)
+    }
+}
+
 pub struct HotkeyTool {
     pub(crate) state: Arc<ToolState>,
 }
@@ -41,16 +85,20 @@ impl Tool for HotkeyTool {
             description: "Press a combination of keys simultaneously — e.g. `[\"ctrl\", \"c\"]` \
                 for Copy, `[\"ctrl\", \"shift\", \"t\"]` for reopen-closed-tab. Dispatch is \
                 target-aware:\n\n\
-                - **Modern XAML / WinUI / UWP targets** route through UI Automation: the driver \
-                walks the target's accessibility subtree, finds a descendant whose AcceleratorKey \
-                matches the combo, and invokes it. No focus steal, no system-queue input.\n\n\
-                - **Legacy Win32 targets with modifiers** (Ctrl+S, Alt+Tab, etc.) route through \
-                `SendInput` against the system input queue, with a brief `SetForegroundWindow` \
-                swap so the events land on the target. This path is necessary because \
-                PostMessage(WM_KEYDOWN, VK_CONTROL) does NOT update the OS-wide modifier state \
-                visible to `GetKeyState` / `TranslateAccelerator`, so Win32 apps that bind \
-                accelerators via `TranslateAccelerator` (LibreOffice, FAR, classic Notepad, etc.) \
-                never see the combo as a real accelerator on the PostMessage-only path. \
+                - **Modern XAML / WinUI / UWP targets** use a bounded fallback chain: first \
+                invoke an exact UIA AcceleratorKey / `(Ctrl+X)` name hint; then, only when the \
+                target already owns keyboard focus, expand collapsed menu-like UIA nodes and \
+                rescan; finally use SendInput only when this call opts in with \
+                `delivery_mode:\"foreground\"` or `allow_foreground_fallback:true`. Without \
+                that opt-in a scan miss refuses with a structured `next_call` hint and never \
+                borrows focus. Foreground delivery restores the prior foreground window and \
+                reports `focus_borrowed_ms`.\n\n\
+                - **Legacy Win32 targets with modifiers** (Ctrl+S, Alt+Tab, etc.) use PostMessage \
+                in background when the target accepts it. `delivery_mode:\"foreground\"` routes \
+                through `SendInput` against the system input queue, with a brief \
+                `SetForegroundWindow` swap so the events land on the target. This path is \
+                necessary because PostMessage(WM_KEYDOWN, VK_CONTROL) does NOT update the \
+                OS-wide modifier state visible to `GetKeyState` / `TranslateAccelerator`. \
                 Trade-off: brief foreground swap (mitigated by restoring the previous foreground \
                 after the keystrokes flush). Requires the daemon to have UIAccess integrity so \
                 `SetForegroundWindow` is permitted — the MCP proxy auto-prefers the \
@@ -58,7 +106,7 @@ impl Tool for HotkeyTool {
                 - **Legacy Win32 targets without modifiers** (plain `enter`, `tab`, `f5`, etc.) \
                 route through `PostMessage(WM_KEYDOWN/UP)` — no focus steal, no need to update \
                 modifier state.\n\n\
-                The target does NOT need to be frontmost in any branch.\n\n\
+                The target does NOT need to be frontmost for a background branch; the explicit foreground rung fronts it only for the scoped input transaction.\n\n\
                 **`window_id`** (optional): explicit HWND when the pid owns more than one \
                 window; otherwise the pid's first visible window is used.\n\n\
                 Recognized modifiers: ctrl/control, shift, alt, win/windows. Non-modifier \
@@ -77,7 +125,8 @@ impl Tool for HotkeyTool {
                     "x":{"type":"number","description":"Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the combo (so e.g. Ctrl+V pastes into that field). Pass with y. Use for Chromium/Electron surfaces the background combo can't reach."},
                     "y":{"type":"number","description":"Window-local screenshot-pixel Y (see x)."},
                     "window_id":{"type":"integer","description":"Explicit HWND when the pid owns multiple windows."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema(),
+                    "allow_foreground_fallback": cua_driver_core::tool_schema::allow_foreground_fallback_schema()
                 },"additionalProperties":false
             }),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -127,12 +176,14 @@ impl Tool for HotkeyTool {
             })
             .await
             {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "Sent {key_display} to the foreground application (scope:desktop)."
+                Ok(Ok(report)) => ToolResult::text(format!(
+                    "Sent {key_display} to the foreground application (scope:desktop). {}",
+                    report.sentence()
                 ))
                 .with_structured(json!({
                     "scope": "desktop", "path": "SendInput", "keys": full_keys,
-                    "effect": "unverifiable"
+                    "effect": "unverifiable",
+                    "focus": report.structured_fields(),
                 })),
                 Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
                 Err(error) => ToolResult::error(format!("desktop hotkey task failed: {error}")),
@@ -185,6 +236,11 @@ impl Tool for HotkeyTool {
         };
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
         let delivery = DeliveryMode::from_args(&args);
+        let allow_foreground_fallback =
+            match crate::input::delivery::allow_foreground_fallback_opt_in(&args, delivery) {
+                Ok(allow) => allow,
+                Err(result) => return result,
+            };
 
         // Resolve HWND: use window_id if given, else pick first window for pid.
         let hwnd = match hwnd_opt {
@@ -265,44 +321,266 @@ impl Tool for HotkeyTool {
         }
 
         if !px_focus && crate::input::is_xaml_host_hwnd(hwnd) {
+            use crate::uia::windows_enum::{AcceleratorInvokeError, AcceleratorScanStatus};
+
             let mut accelerator_keys = mods.clone();
             accelerator_keys.push(key.clone());
             let accelerator_combo = accelerator_keys.join("+");
             let key_display_for_result = key_display.clone();
-            // UIA cross-process subtree walks can wedge on a bad provider —
-            // bound the call so a hung provider returns an error instead of
-            // blocking the daemon indefinitely. 4 s matches the budget
-            // `get_window_state.rs` uses for similar UIA scans (`UIA_SCREENSHOT_TIMEOUT`).
-            let result = tokio::task::spawn_blocking({
+
+            // Rung 1: the accelerator/name-hint scan that already existed. It
+            // remains first because a successful UIA activation is more precise
+            // than system-queue keystrokes and does not borrow foreground.
+            let first_scan = tokio::task::spawn_blocking({
                 let admitted = admitted.clone();
+                let accelerator_combo = accelerator_combo.clone();
                 move || {
                     let _admission = &admitted;
-                    crate::uia::windows_enum::try_invoke_accelerator_in_window(
+                    crate::uia::windows_enum::scan_accelerator_in_window(
                         hwnd as isize,
                         &accelerator_combo,
                     )
                 }
             })
             .await;
-            return match result {
-                Ok(Ok((true, _))) => ToolResult::text(format!(
+
+            let mut chain_trace = json!({});
+            let mut scan_incomplete = false;
+            let (first_status, first_scanned, first_error) = match first_scan {
+                Ok(Ok(report)) => (Some(report.status), report.scanned, None),
+                Ok(Err(AcceleratorInvokeError::Activation(error))) => {
+                    return ToolResult::error(format!(
+                        "hotkey on a modern XAML / UWP target matched `{key_display_for_result}`, \
+                         but activating that element failed: {error}. Nothing was retried \
+                         through foreground input because the activation may already have \
+                         had an effect."
+                    ))
+                    .with_structured(json!({
+                        "code": "uia_activation_failed",
+                        "effect": "unverifiable",
+                        "path": "uia_accelerator",
+                    }));
+                }
+                Ok(Err(AcceleratorInvokeError::Scan(error))) => {
+                    scan_incomplete = true;
+                    (None, 0usize, Some(error.to_string()))
+                }
+                Err(error) => {
+                    return ToolResult::error(format!("hotkey UIA scan task failed: {error}"));
+                }
+            };
+            chain_trace["rung1_uia_accelerator"] = json!({
+                "status": first_status.map(accelerator_scan_status_name).unwrap_or("scan_failed"),
+                "scanned": first_scanned,
+                "error": first_error,
+            });
+
+            if first_status == Some(AcceleratorScanStatus::Invoked) {
+                return ToolResult::text(format!(
                     "✅ Pressed {key_display_for_result} on pid {raw_pid} via UIA \
                      InvokePattern/TogglePattern (XAML / UWP target)."
-                )),
-                Ok(Ok((false, scanned))) => ToolResult::error(format!(
+                ))
+                .with_structured(json!({
+                    "path": "uia_accelerator",
+                    "transport": "uia",
+                    "keys": full_keys,
+                    "effect": "unverifiable",
+                    "scan": chain_trace,
+                }));
+            }
+
+            // Rung 2: closed XAML menus often do not instantiate their items in
+            // the first subtree scan. Expanding menus mutates visible UI, so it
+            // is feasible only when the target already owns keyboard focus; the
+            // expansion scan collapses what it opened when it does not invoke.
+            if first_status.is_some() {
+                let menu_scan = tokio::task::spawn_blocking({
+                    let accelerator_combo = accelerator_combo.clone();
+                    move || {
+                        if !crate::uia::windows_enum::target_has_focused_uia_element(hwnd as isize)
+                        {
+                            return None;
+                        }
+                        Some(crate::uia::windows_enum::scan_accelerator_expanding_menus(
+                            hwnd as isize,
+                            &accelerator_combo,
+                        ))
+                    }
+                })
+                .await;
+                match menu_scan {
+                    Ok(None) => {
+                        chain_trace["rung2_menu_expansion"] = json!({
+                            "attempted": false,
+                            "reason": "target did not own keyboard focus",
+                        });
+                    }
+                    Ok(Some(Ok(report))) => {
+                        chain_trace["rung2_menu_expansion"] = json!({
+                            "attempted": true,
+                            "status": accelerator_scan_status_name(report.status),
+                            "scanned": report.scanned,
+                            "menu_expansions": report.menu_expansions,
+                        });
+                        if report.status == AcceleratorScanStatus::Invoked {
+                            return ToolResult::text(format!(
+                                "✅ Pressed {key_display_for_result} on pid {raw_pid} via UIA \
+                                 InvokePattern/TogglePattern after expanding a collapsed menu."
+                            ))
+                            .with_structured(json!({
+                                "path": "uia_menu_expansion",
+                                "transport": "uia",
+                                "keys": full_keys,
+                                "effect": "unverifiable",
+                                "scan": chain_trace,
+                            }));
+                        }
+                    }
+                    Ok(Some(Err(AcceleratorInvokeError::Activation(error)))) => {
+                        return ToolResult::error(format!(
+                            "hotkey on a modern XAML / UWP target matched `{key_display_for_result}` \
+                             after menu expansion, but activating that element failed: {error}. \
+                             Nothing was retried through foreground input because the activation \
+                             may already have had an effect."
+                        ))
+                        .with_structured(json!({
+                            "code": "uia_activation_failed",
+                            "effect": "unverifiable",
+                            "path": "uia_menu_expansion",
+                            "scan": chain_trace,
+                        }));
+                    }
+                    Ok(Some(Err(AcceleratorInvokeError::Scan(error)))) => {
+                        scan_incomplete = true;
+                        chain_trace["rung2_menu_expansion"] = json!({
+                            "attempted": true,
+                            "status": "scan_failed",
+                            "error": error.to_string(),
+                        });
+                    }
+                    Err(error) => {
+                        return ToolResult::error(format!(
+                            "hotkey UIA menu-expansion task failed: {error}"
+                        ));
+                    }
+                }
+            } else {
+                chain_trace["rung2_menu_expansion"] = json!({
+                    "attempted": false,
+                    "reason": "initial UIA scan did not complete",
+                });
+            }
+
+            if scan_incomplete {
+                return ToolResult::error(format!(
                     "hotkey on a modern XAML / UWP target (pid {raw_pid}, hwnd {hwnd}) \
-                     could not find a UIA AcceleratorKey or `(Ctrl+X)`-style name hint \
-                     matching `{key_display_for_result}` (scanned {scanned} element(s)). \
-                     PostMessage WM_KEYDOWN/UP is ignored by this target's input pipeline. \
-                     Common cause: the action is nested behind a closed menu (e.g. modern \
-                     Notepad's Save under the File menu) — its element isn't in the visible \
-                     subtree until the menu is opened. Call \
-                     `get_window_state(pid={raw_pid}, window_id={hwnd})` to inspect available \
-                     UIA actions, then use an exposed accelerator or `click` the matching \
-                     element directly."
-                )),
-                Ok(Err(e)) => ToolResult::error(format!("hotkey (UIA path): {e}")),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                     could not complete its UIA accelerator scan for `{key_display_for_result}`. \
+                     Foreground fallback was not used: a timed-out scan may still have an \
+                     activation in flight, so replaying the chord could double-fire it. \
+                     Inspect the app with get_window_state before deciding whether to retry."
+                ))
+                .with_structured(json!({
+                    "code": "uia_scan_incomplete",
+                    "effect": "unverifiable",
+                    "path": "uia_accelerator",
+                    "scan": chain_trace,
+                    "retryable": false,
+                }));
+            }
+            let Some(foreground_opt_in) = xaml_foreground_after_completed_scan(
+                scan_incomplete,
+                delivery,
+                allow_foreground_fallback,
+            ) else {
+                let next_call = json!({
+                    "tool": "hotkey",
+                    "arguments": {
+                        "pid": raw_pid,
+                        "window_id": hwnd,
+                        "keys": full_keys,
+                        "allow_foreground_fallback": true,
+                    }
+                });
+                return ToolResult::error(format!(
+                    "hotkey on a modern XAML / UWP target (pid {raw_pid}, hwnd {hwnd}) \
+                     could not activate a UIA AcceleratorKey or `(Ctrl+X)`-style name hint \
+                     matching `{key_display_for_result}` after the bounded background chain \
+                     (see structured `scan`). PostMessage WM_KEYDOWN/UP is ignored by this \
+                     target's input pipeline, and no focus was borrowed because this call did \
+                     not opt in. Retry with `allow_foreground_fallback:true` (or explicitly \
+                     with delivery_mode:\"foreground\"); the driver will restore the prior \
+                     foreground window and report how long focus was borrowed."
+                ))
+                .with_structured(json!({
+                    "code": "xaml_accelerator_not_found",
+                    "effect": "refused",
+                    "path": "uia_accelerator",
+                    "scan": chain_trace,
+                    "next_call": next_call,
+                    "suggestion": "Retry with allow_foreground_fallback:true or delivery_mode:\"foreground\".",
+                }));
+            };
+
+            // Rung 3: explicit, per-call foreground delivery. The foreground
+            // primitive itself confirms the exact HWND, waits for the target to
+            // drain the input, and restores the previous foreground window.
+            let focus_target = elem_idx.map(|idx| {
+                let point = admitted.as_ref().map(|element| element.center);
+                (idx, point)
+            });
+            let send_result = tokio::task::spawn_blocking({
+                let admitted = admitted.clone();
+                move || {
+                    let _admission = &admitted;
+                    let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
+                    crate::input::send_key_synthesized_after_focus(hwnd, &key, &modifiers, || {
+                        if let Some((idx, point)) = focus_target {
+                            focus_cached_element_for_foreground(&admitted, hwnd, idx, point)?;
+                        }
+                        Ok(())
+                    })
+                }
+            })
+            .await;
+            return match send_result {
+                Ok(Ok(report)) => {
+                    if report.borrowed && !report.previous_foreground_restored {
+                        ToolResult::error(format!(
+                            "Sent {key_display_for_result} on pid {raw_pid} via foreground \
+                             SendInput fallback, but restoration of the previous foreground \
+                             window could not be confirmed. Do not retry blindly; inspect \
+                             the foreground state first."
+                        ))
+                        .with_structured(json!({
+                            "code": "foreground_restore_unconfirmed",
+                            "effect": "unverifiable",
+                            "path": "SendInput",
+                            "scan": chain_trace,
+                            "foreground_opt_in": foreground_opt_in,
+                            "focus": report.structured_fields(),
+                        }))
+                    } else {
+                        ToolResult::text(format!(
+                            "✅ Pressed {key_display_for_result} on pid {raw_pid} via SendInput \
+                             foreground fallback ({foreground_opt_in}). {}",
+                            report.sentence()
+                        ))
+                        .with_structured(json!({
+                            "path": "SendInput",
+                            "transport": "native_api",
+                            "keys": full_keys,
+                            "effect": "unverifiable",
+                            "scan": chain_trace,
+                            "foreground_opt_in": foreground_opt_in,
+                            "focus": report.structured_fields(),
+                            "focus_borrowed": report.borrowed,
+                            "focus_borrowed_ms": report.duration_ms,
+                            "foreground_restored": report.previous_foreground_restored,
+                        }))
+                    }
+                }
+                Ok(Err(error)) => crate::typing_turn::foreground_input_error(error),
+                Err(error) => ToolResult::error(format!("hotkey foreground task failed: {error}")),
             };
         }
 
@@ -380,8 +658,9 @@ impl Tool for HotkeyTool {
                         }
                         Ok(())
                     })
+                    .map(|report| (true, Some(report)))
                 } else {
-                    crate::input::post_key(hwnd, &key, &m)
+                    crate::input::post_key(hwnd, &key, &m).map(|()| (false, None))
                 }
             }
         })
@@ -392,12 +671,73 @@ impl Tool for HotkeyTool {
             "PostMessage"
         };
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "✅ Pressed {key_display} on pid {raw_pid} via {path} \
-                 (Win32 target)."
-            )),
+            Ok(Ok((_used_send_input, focus_report))) => {
+                let mut structured = json!({
+                    "path": path,
+                    "keys": full_keys,
+                    "effect": "unverifiable",
+                });
+                let suffix = if let Some(report) = focus_report {
+                    structured["focus"] = report.structured_fields();
+                    format!(" {}", report.sentence())
+                } else {
+                    String::new()
+                };
+                ToolResult::text(format!(
+                    "✅ Pressed {key_display} on pid {raw_pid} via {path}                      (Win32 target).{suffix}"
+                ))
+                .with_structured(structured)
+            }
             Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{xaml_foreground_after_completed_scan, xaml_foreground_opt_in};
+    use crate::input::delivery::DeliveryMode;
+
+    #[test]
+    fn xaml_foreground_fallback_requires_per_call_opt_in() {
+        assert_eq!(
+            xaml_foreground_opt_in(DeliveryMode::Foreground, false),
+            Some("delivery_mode")
+        );
+        assert_eq!(
+            xaml_foreground_opt_in(DeliveryMode::BackgroundPreferred, true),
+            Some("allow_foreground_fallback")
+        );
+        for (mode, allow) in [
+            (DeliveryMode::BackgroundPreferred, false),
+            (DeliveryMode::BackgroundStrict, false),
+            (DeliveryMode::BackgroundStrict, true),
+        ] {
+            assert_eq!(
+                xaml_foreground_opt_in(mode, allow),
+                None,
+                "{mode:?}/{allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_incomplete_uia_scan_never_falls_through_to_foreground() {
+        for mode in [
+            DeliveryMode::Foreground,
+            DeliveryMode::BackgroundPreferred,
+            DeliveryMode::BackgroundStrict,
+        ] {
+            assert_eq!(
+                xaml_foreground_after_completed_scan(true, mode, true),
+                None,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            xaml_foreground_after_completed_scan(false, DeliveryMode::BackgroundPreferred, true),
+            Some("allow_foreground_fallback")
+        );
     }
 }
