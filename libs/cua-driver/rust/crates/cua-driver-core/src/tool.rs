@@ -875,6 +875,11 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
             .entry(crate::post_action_wait::POST_ACTION_WAIT_ARG)
             .or_insert_with(crate::post_action_wait::schema);
     }
+    if crate::auto_wait::accepts(tool_name) {
+        properties
+            .entry(crate::auto_wait::AUTO_WAIT_MS_ARG)
+            .or_insert_with(crate::auto_wait::schema);
+    }
     // Dispatch checks `ui_tree_revision` before delivery (see
     // `crate::ui_tree_revision`).
     if crate::ui_tree_revision::accepts(tool_name) {
@@ -2087,19 +2092,71 @@ impl ToolRegistry {
         } else {
             Ok(crate::post_action_wait::PostActionWait::Default)
         };
+        let auto_wait = if crate::auto_wait::accepts(tool) {
+            crate::auto_wait::from_args(tool, &args)
+        } else {
+            Ok(crate::auto_wait::AutoWait::default())
+        };
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(tool))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
             .flatten();
-        let mut result = match wait {
-            Ok(wait) => {
-                crate::post_action_wait::scope(
-                    wait,
-                    self.invoke_authorized_unannotated(name, args, context, evidence),
-                )
-                .await
+        let mut result;
+        match (wait, auto_wait) {
+            (Err((message, structured)), _) | (_, Err((message, structured))) => {
+                result = ToolResult::error(message).with_structured(structured)
             }
-            Err((message, structured)) => ToolResult::error(message).with_structured(structured),
-        };
+            (Ok(wait), Ok(auto_wait)) => {
+                let mut auto_wait_attempts = 1u32;
+                let auto_wait_elapsed_ms;
+                let auto_wait_outcome;
+                let started = std::time::Instant::now();
+                loop {
+                    let mut invocation_args = args.clone();
+                    if let Some(object) = invocation_args.as_object_mut() {
+                        object.remove(crate::auto_wait::AUTO_WAIT_MS_ARG);
+                    }
+                    result = crate::post_action_wait::scope(
+                        wait,
+                        self.invoke_authorized_unannotated(
+                            name,
+                            invocation_args,
+                            context,
+                            evidence,
+                        ),
+                    )
+                    .await;
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let retry = crate::auto_wait::should_retry(tool, &result);
+                    if auto_wait.budget_ms == 0 || !retry || elapsed_ms >= auto_wait.budget_ms {
+                        auto_wait_elapsed_ms = elapsed_ms;
+                        auto_wait_outcome = if auto_wait.budget_ms == 0 {
+                            "disabled"
+                        } else if retry {
+                            "exhausted"
+                        } else if result.is_error == Some(true) {
+                            "terminal_error"
+                        } else {
+                            "ready"
+                        };
+                        break;
+                    }
+                    let remaining = auto_wait.budget_ms - elapsed_ms;
+                    let pause = crate::auto_wait::RETRY_INTERVAL
+                        .min(std::time::Duration::from_millis(remaining));
+                    tokio::time::sleep(pause).await;
+                    auto_wait_attempts += 1;
+                }
+                if auto_wait.budget_ms > 0 {
+                    crate::auto_wait::annotate_error(
+                        &mut result,
+                        auto_wait.budget_ms,
+                        auto_wait_attempts,
+                        auto_wait_elapsed_ms,
+                        auto_wait_outcome,
+                    );
+                }
+            }
+        }
         // Fast path `on` (CUA-3102): a direct action returns the window's
         // delta in the same result, so the agent needs no separate re-read.
         if let Some((pid, window_id)) = delta_target.filter(|_| result.is_error != Some(true)) {
@@ -4066,6 +4123,36 @@ mod runtime_isolation_tests {
         }
     }
 
+    struct TransientRefusalProbe {
+        hits: Arc<AtomicUsize>,
+        succeed_after: usize,
+        uncertain: bool,
+        def: super::ToolDef,
+    }
+
+    #[async_trait::async_trait]
+    impl super::Tool for TransientRefusalProbe {
+        fn def(&self) -> &super::ToolDef {
+            &self.def
+        }
+
+        async fn invoke(&self, _args: serde_json::Value) -> crate::protocol::ToolResult {
+            let hit = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
+            if hit >= self.succeed_after {
+                return crate::protocol::ToolResult::text("input delivered");
+            }
+            let (code, effect) = if self.uncertain {
+                ("delivery_failed", "unverifiable")
+            } else {
+                ("element_disabled", "refused")
+            };
+            crate::protocol::ToolResult::error("not ready").with_structured(serde_json::json!({
+                "code": code,
+                "effect": effect,
+            }))
+        }
+    }
+
     struct AttestedProbe {
         hits: Arc<AtomicUsize>,
         scope: serde_json::Value,
@@ -6012,6 +6099,63 @@ resources:
             1,
             "a refused action is not delivered"
         );
+    }
+
+    #[tokio::test]
+    async fn auto_wait_retries_only_proven_pre_input_readiness_refusals() {
+        use serde_json::json;
+        let schema = json!({"type":"object","properties":{},"additionalProperties":false});
+        let registry_for = |succeed_after, uncertain| {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let mut registry = super::ToolRegistry::new();
+            registry.register(Box::new(TransientRefusalProbe {
+                hits: hits.clone(),
+                succeed_after,
+                uncertain,
+                def: super::ToolDef {
+                    name: "click".into(),
+                    description: "test input".into(),
+                    input_schema: schema.clone(),
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: false,
+                },
+            }));
+            (Arc::new(registry), hits)
+        };
+
+        let (registry, hits) = registry_for(3, false);
+        let result = registry
+            .invoke_with_context("click", json!({}), standard_context())
+            .await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let (registry, hits) = registry_for(3, false);
+        let result = registry
+            .invoke_with_context("click", json!({"auto_wait_ms": 1000}), standard_context())
+            .await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
+        let (registry, hits) = registry_for(10, true);
+        let result = registry
+            .invoke_with_context("click", json!({"auto_wait_ms": 1000}), standard_context())
+            .await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            result.structured_content.unwrap()["auto_wait"]["outcome"],
+            "terminal_error"
+        );
+
+        let (registry, hits) = registry_for(2, false);
+        let result = registry
+            .invoke_with_context("click", json!({"auto_wait_ms": 5001}), standard_context())
+            .await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

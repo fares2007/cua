@@ -182,7 +182,7 @@ fn retry_for_delivery(delivery: &str) -> &'static str {
     }
 }
 
-fn code_of(structured: &Map<String, Value>) -> Option<&str> {
+pub fn error_code(structured: &Map<String, Value>) -> Option<&str> {
     structured
         .get("code")
         .and_then(Value::as_str)
@@ -212,7 +212,7 @@ fn message_is_pre_input_validation(message: &str) -> bool {
 }
 
 fn infer_delivery(tool: &str, structured: &Map<String, Value>, message: &str) -> &'static str {
-    let code = code_of(structured);
+    let code = error_code(structured);
     if structured.get("execution_state").and_then(Value::as_str) == Some("unknown")
         || code.is_some_and(|code| UNCERTAIN_CODES.contains(&code))
     {
@@ -221,18 +221,18 @@ fn infer_delivery(tool: &str, structured: &Map<String, Value>, message: &str) ->
     if code.is_some_and(|code| DELIVERED_UNVERIFIED_CODES.contains(&code)) {
         return DELIVERY_UNVERIFIED;
     }
-    if code.is_some_and(|code| PRE_INPUT_CODES.contains(&code))
-        || message_is_pre_input_validation(message)
-    {
-        return DELIVERY_NOT_DELIVERED;
-    }
-
     match structured.get("effect").and_then(Value::as_str) {
         Some("refused") => return DELIVERY_NOT_DELIVERED,
         Some("unverifiable" | "suspected_noop" | "partial") => return DELIVERY_UNVERIFIED,
         Some("confirmed") => return DELIVERY_VERIFIED,
         _ => {}
     }
+    if code.is_some_and(|code| PRE_INPUT_CODES.contains(&code))
+        || message_is_pre_input_validation(message)
+    {
+        return DELIVERY_NOT_DELIVERED;
+    }
+
     if structured.get("status").and_then(Value::as_str) == Some("refused") {
         return DELIVERY_NOT_DELIVERED;
     }
@@ -245,6 +245,15 @@ fn infer_delivery(tool: &str, structured: &Map<String, Value>, message: &str) ->
         return DELIVERY_NOT_DELIVERED;
     }
     DELIVERY_UNKNOWN
+}
+
+/// Infer the delivery disposition for one structured error without mutating it.
+pub fn infer_error_delivery(
+    tool: &str,
+    structured: &Map<String, Value>,
+    message: &str,
+) -> &'static str {
+    infer_delivery(tool, structured, message)
 }
 
 fn recovery_for(tool: &str, code: Option<&str>, delivery: &str) -> Option<Value> {
@@ -294,7 +303,7 @@ pub fn ensure_error_disposition(tool: &str, structured: &mut Map<String, Value>,
         json!({ "delivery": delivery, "retry": retry }),
     );
     if !structured.contains_key("recovery") {
-        if let Some(recovery) = recovery_for(tool, code_of(structured), delivery) {
+        if let Some(recovery) = recovery_for(tool, error_code(structured), delivery) {
             structured.insert("recovery".to_owned(), recovery);
         }
     }
