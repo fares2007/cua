@@ -69,22 +69,10 @@ pub(crate) fn should_restore_foreground(
     target_pid: u32,
     keep_foreground: bool,
 ) -> bool {
-    // cua-plus divergence from the same-pid skip: the unconditional pre-merge
-    // restore guard turned out to be load-bearing for input delivery. In
-    // contested-foreground sessions (and single-process multi-window apps like
-    // modern Notepad, where the foreground window can be a *different* window
-    // of the target process), skipping the guard lets focus drift and every
-    // subsequent keyboard/scroll/pixel input lands nowhere — the eval suite
-    // regressed 14/0/2 -> 8/6/2 on exactly those rows. The Qt popup problem
-    // this skip solved is real, but the safe default is the historical
-    // always-restore; popup/menu flows opt out explicitly per click with
-    // keep_foreground:true.
     if keep_foreground || prev_fg_addr == 0 || prev_fg_addr == target_hwnd as usize {
         return false;
     }
-    let _ = prev_fg_pid;
-    let _ = target_pid;
-    true
+    prev_fg_pid != Some(target_pid)
 }
 
 // ── click ─────────────────────────────────────────────────────────────────────
@@ -1624,9 +1612,13 @@ mod click_capture_id_schema_tests {
             42,
             false
         ));
-        // same-pid foreground no longer skips the restore guard: the guard is
-        // load-bearing for focus maintenance (see divergence note above)
-        assert!(should_restore_foreground(0x200, 0x100, Some(42), 42, false));
+        assert!(!should_restore_foreground(
+            0x200,
+            0x100,
+            Some(42),
+            42,
+            false
+        ));
         assert!(!should_restore_foreground(0x300, 0x100, Some(99), 42, true));
         assert!(should_restore_foreground(0x300, 0x100, Some(99), 42, false));
     }
