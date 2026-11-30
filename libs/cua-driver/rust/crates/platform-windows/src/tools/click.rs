@@ -39,6 +39,42 @@ fn capture_admission_refusal(error: anyhow::Error) -> ToolResult {
     }))
 }
 
+fn hwnd_owning_pid(hwnd_addr: usize) -> Option<u32> {
+    if hwnd_addr == 0 {
+        return None;
+    }
+    let mut owner_pid: u32 = 0;
+    unsafe {
+        let hwnd = windows::Win32::Foundation::HWND(hwnd_addr as *mut _);
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            hwnd,
+            Some(&mut owner_pid),
+        );
+    }
+    (owner_pid != 0).then_some(owner_pid)
+}
+
+/// Decide whether a foreground click should restore `prev_fg_addr` afterward.
+///
+/// Restoring focus when `prev_fg_addr` is already owned by `target_pid` (for
+/// example after `bring_to_front`, or when the user already focused the app)
+/// causes the background polling guard to yank focus back to the main window
+/// the moment a click opens a Qt/Win32 dropdown menu or dialog owned by the
+/// same process — dismissing the menu immediately. Callers can also pass
+/// `keep_foreground: true` on multi-step menu/dialog flows.
+pub(crate) fn should_restore_foreground(
+    prev_fg_addr: usize,
+    target_hwnd: u64,
+    prev_fg_pid: Option<u32>,
+    target_pid: u32,
+    keep_foreground: bool,
+) -> bool {
+    if keep_foreground || prev_fg_addr == 0 || prev_fg_addr == target_hwnd as usize {
+        return false;
+    }
+    prev_fg_pid != Some(target_pid)
+}
+
 // ── click ─────────────────────────────────────────────────────────────────────
 
 fn posted_pixel_click_result(pid: u32, click_word: &str) -> ToolResult {
@@ -224,7 +260,8 @@ impl Tool for ClickTool {
                     "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
                     "observe": super::observe::schema(),
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
+                    "delivery_mode": crate::input::delivery::delivery_mode_schema(),
+                    "keep_foreground":{"type":"boolean","default":false,"description":"Default false. When true with delivery_mode:\"foreground\", do not restore the prior foreground window afterward. Use for multi-step popup menu or dialog flows where restoring focus immediately dismisses the opened menu."}
                 },"additionalProperties":false
             }),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -399,6 +436,7 @@ impl Tool for ClickTool {
         // a modifier passed to a background click is necessarily ignored there.
         let modifiers: Vec<String> = args.str_array("modifier");
         let delivery = DeliveryMode::from_args(&args);
+        let keep_foreground = args.bool_or("keep_foreground", false);
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
             return ToolResult::error(
                 "click modifiers require delivery_mode:\"foreground\" on Windows; UIA and \
@@ -601,7 +639,15 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                if should_restore_foreground(
+                    prev_fg_addr,
+                    hwnd,
+                    hwnd_owning_pid(prev_fg_addr),
+                    pid,
+                    keep_foreground,
+                ) {
+                    tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                }
                 let half = if want_expand { "dropdown" } else { "press" };
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
@@ -764,7 +810,15 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                if should_restore_foreground(
+                    prev_fg_addr,
+                    hwnd,
+                    hwnd_owning_pid(prev_fg_addr),
+                    pid,
+                    keep_foreground,
+                ) {
+                    tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                }
                 return match send_result {
                     Ok(Ok(())) => ToolResult::text(format!(
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
@@ -1139,7 +1193,15 @@ impl Tool for ClickTool {
                     }
                 })
                 .await;
-                tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                if should_restore_foreground(
+                    prev_fg_addr,
+                    hwnd,
+                    hwnd_owning_pid(prev_fg_addr),
+                    pid,
+                    keep_foreground,
+                ) {
+                    tokio::spawn(restore_foreground_polling_best_effort(prev_fg_addr, pid));
+                }
                 return match send_result {
                     Ok(Ok(())) => {
                         let click_word = match count {
@@ -1533,5 +1595,17 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
+        let keep_fg = props.get("keep_foreground").expect("keep_foreground present");
+        assert_eq!(keep_fg["type"], "boolean");
+    }
+
+    #[test]
+    fn restore_foreground_skips_same_pid_and_keep_foreground() {
+        use super::should_restore_foreground;
+        assert!(!should_restore_foreground(0, 0x100, None, 42, false));
+        assert!(!should_restore_foreground(0x100, 0x100, Some(42), 42, false));
+        assert!(!should_restore_foreground(0x200, 0x100, Some(42), 42, false));
+        assert!(!should_restore_foreground(0x300, 0x100, Some(99), 42, true));
+        assert!(should_restore_foreground(0x300, 0x100, Some(99), 42, false));
     }
 }

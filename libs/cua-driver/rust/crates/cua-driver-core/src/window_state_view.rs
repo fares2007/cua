@@ -112,6 +112,8 @@ pub struct ViewOptions {
     pub since: Option<String>,
     /// False for a screenshot-only read (`include_accessibility_tree:false`).
     pub tree_read: bool,
+    /// When true, annotate markdown rows with compact `@(x,y wxh)` bounds.
+    pub include_bounds: bool,
 }
 
 /// JSON schema fragments for the shared arguments, so every backend declares
@@ -138,6 +140,10 @@ pub fn schema_properties() -> Value {
         "display_only": {
             "type": "boolean",
             "description": DISPLAY_ONLY_DESCRIPTION
+        },
+        "include_bounds": {
+            "type": "boolean",
+            "description": "Default false. When true with tree_format \"markdown\" or \"both\", append compact screenshot-space bounding boxes @(x,y wxh) (falling back to native frame) onto each indexed markdown row so text-only MCP hosts can read element coordinates without switching to tree_format \"elements\"."
         }
     })
 }
@@ -246,6 +252,7 @@ impl ViewOptions {
                 .get("include_accessibility_tree")
                 .and_then(Value::as_bool)
                 != Some(false),
+            include_bounds: args.get("include_bounds").and_then(Value::as_bool) == Some(true),
         })
     }
 
@@ -495,7 +502,13 @@ pub fn apply(
             }
             match opts.tree_format {
                 TreeFormat::Markdown => {
-                    body = md.clone();
+                    body = if opts.include_bounds {
+                        let annotated = annotate_markdown_with_bounds(&md, structured);
+                        structured["tree_markdown"] = json!(annotated);
+                        annotated
+                    } else {
+                        md.clone()
+                    };
                     retain_elements(structured, TreeFormat::Markdown, None);
                 }
                 TreeFormat::Elements => {
@@ -505,7 +518,13 @@ pub fn apply(
                     }
                 }
                 TreeFormat::Both => {
-                    body = md.clone();
+                    body = if opts.include_bounds {
+                        let annotated = annotate_markdown_with_bounds(&md, structured);
+                        structured["tree_markdown"] = json!(annotated);
+                        annotated
+                    } else {
+                        md.clone()
+                    };
                 }
             }
         }
@@ -530,6 +549,77 @@ pub fn apply(
 
     rewrite_tree_block(content, &md, &header_extra, &body);
     drop_walk_diagnostics(opts, structured);
+}
+
+fn format_frame_tag(frame: &Value) -> Option<String> {
+    let x = frame.get("x")?.as_f64()?.round() as i64;
+    let y = frame.get("y")?.as_f64()?.round() as i64;
+    let w = frame
+        .get("width")
+        .or_else(|| frame.get("w"))?
+        .as_f64()?
+        .round() as i64;
+    let h = frame
+        .get("height")
+        .or_else(|| frame.get("h"))?
+        .as_f64()?
+        .round() as i64;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(format!("@({x},{y} {w}x{h})"))
+}
+
+/// Annotate indexed markdown rows (`- [N] ...`) with compact `@(x,y wxh)` bounds
+/// from `structured["elements"]` (preferring `screenshot_frame`, falling back to `frame`).
+pub fn annotate_markdown_with_bounds(md: &str, structured: &Value) -> String {
+    let mut bounds: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    if let Some(elements) = structured.get("elements").and_then(Value::as_array) {
+        for el in elements {
+            let Some(idx) = el.get("element_index").and_then(Value::as_u64) else {
+                continue;
+            };
+            let frame = el.get("screenshot_frame").or_else(|| el.get("frame"));
+            if let Some(tag) = frame.and_then(format_frame_tag) {
+                bounds.insert(idx, tag);
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return md.to_owned();
+    }
+    let trailing_nl = md.ends_with('\n');
+    let annotated: Vec<String> = md
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let Some(rest) = trimmed.strip_prefix("- [") else {
+                return line.to_owned();
+            };
+            let Some(close) = rest.find(']') else {
+                return line.to_owned();
+            };
+            let Ok(idx) = rest[..close].parse::<u64>() else {
+                return line.to_owned();
+            };
+            let Some(tag) = bounds.get(&idx) else {
+                return line.to_owned();
+            };
+            let indent_len = line.len() - trimmed.len();
+            let after_idx = indent_len + 3 + close + 1;
+            if let Some(rel_attr) = line[after_idx..].rfind(" [") {
+                let split_at = after_idx + rel_attr;
+                format!("{} {}{}", &line[..split_at], tag, &line[split_at..])
+            } else {
+                format!("{line} {tag}")
+            }
+        })
+        .collect();
+    let mut out = annotated.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    out
 }
 
 /// A `query` that matched no row would otherwise return a bare header over an
@@ -2199,5 +2289,40 @@ mod tests {
         );
         assert!(s.get("background_input").is_some());
         assert!(s.get("_note").is_some());
+    }
+
+    #[test]
+    fn include_bounds_annotates_markdown_rows_with_screenshot_frame() {
+        let md = "- [0] Window \"Fusion\"\n  - [1] Group \"QAT\" [id=QATToolBar-0 actions=[invoke]]\n  - [2] Button \"Save\"";
+        let (mut content, mut s) = payload("s000000f1", md);
+        s["elements"] = json!([
+            {
+                "element_index": 1,
+                "role": "Group",
+                "frame": {"x": 600, "y": 40, "width": 240, "height": 40},
+                "screenshot_frame": {"x": 504.2, "y": 31.1, "width": 190.4, "height": 32.0}
+            },
+            {
+                "element_index": 2,
+                "role": "Button",
+                "frame": {"x": 700, "y": 40, "width": 40, "height": 40}
+            }
+        ]);
+        apply(
+            &opts(json!({"include_bounds": true})),
+            &ctx(7099),
+            &mut content,
+            &mut s,
+        );
+        let text = text_of(&content);
+        assert!(
+            text.contains("- [1] Group \"QAT\" @(504,31 190x32) [id=QATToolBar-0 actions=[invoke]]"),
+            "missing screenshot_frame annotation in: {text}"
+        );
+        assert!(
+            text.contains("- [2] Button \"Save\" @(700,40 40x40)"),
+            "missing fallback frame annotation in: {text}"
+        );
+        assert!(s.get("elements").is_none());
     }
 }
