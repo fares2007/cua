@@ -1595,7 +1595,9 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
-        let keep_fg = props.get("keep_foreground").expect("keep_foreground present");
+        let keep_fg = props
+            .get("keep_foreground")
+            .expect("keep_foreground present");
         assert_eq!(keep_fg["type"], "boolean");
     }
 
@@ -1603,8 +1605,20 @@ mod click_capture_id_schema_tests {
     fn restore_foreground_skips_same_pid_and_keep_foreground() {
         use super::should_restore_foreground;
         assert!(!should_restore_foreground(0, 0x100, None, 42, false));
-        assert!(!should_restore_foreground(0x100, 0x100, Some(42), 42, false));
-        assert!(!should_restore_foreground(0x200, 0x100, Some(42), 42, false));
+        assert!(!should_restore_foreground(
+            0x100,
+            0x100,
+            Some(42),
+            42,
+            false
+        ));
+        assert!(!should_restore_foreground(
+            0x200,
+            0x100,
+            Some(42),
+            42,
+            false
+        ));
         assert!(!should_restore_foreground(0x300, 0x100, Some(99), 42, true));
         assert!(should_restore_foreground(0x300, 0x100, Some(99), 42, false));
     }

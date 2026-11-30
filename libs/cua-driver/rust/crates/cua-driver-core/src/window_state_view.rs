@@ -2316,7 +2316,9 @@ mod tests {
         );
         let text = text_of(&content);
         assert!(
-            text.contains("- [1] Group \"QAT\" @(504,31 190x32) [id=QATToolBar-0 actions=[invoke]]"),
+            text.contains(
+                "- [1] Group \"QAT\" @(504,31 190x32) [id=QATToolBar-0 actions=[invoke]]"
+            ),
             "missing screenshot_frame annotation in: {text}"
         );
         assert!(
