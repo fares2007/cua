@@ -733,34 +733,11 @@ fn send_click_synthesized_mods_impl(
             // Only the move record carries absolute coordinates. Button-only
             // records act at the current pointer position; adding ABSOLUTE to
             // them can prevent retained-mode controls from seeing the press.
-            // For explicit foreground window clicks, separate move -> down -> up
-            // briefly so custom Qt/retained-mode toolbars register hover before
-            // press and process the click cleanly.
-            if mode == ClickMode::Window {
-                let m_sent = SendInput(&[move_input], std::mem::size_of::<INPUT>() as i32);
-                if m_sent != 1 {
-                    sent_ok = false;
-                    break;
-                }
-                sleep(Duration::from_millis(20));
-                let d_sent = SendInput(&[down_input], std::mem::size_of::<INPUT>() as i32);
-                if d_sent != 1 {
-                    sent_ok = false;
-                    break;
-                }
-                sleep(Duration::from_millis(20));
-                let u_sent = SendInput(&[up_input], std::mem::size_of::<INPUT>() as i32);
-                if u_sent != 1 {
-                    sent_ok = false;
-                    break;
-                }
-            } else {
-                let events = [move_input, down_input, up_input];
-                let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-                if sent as usize != events.len() {
-                    sent_ok = false;
-                    break;
-                }
+            let events = [move_input, down_input, up_input];
+            let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+            if sent as usize != events.len() {
+                sent_ok = false;
+                break;
             }
             if i + 1 < count {
                 sleep(Duration::from_millis(80));

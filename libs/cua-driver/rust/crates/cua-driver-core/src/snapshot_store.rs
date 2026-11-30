@@ -158,9 +158,10 @@ fn screenshot_context_refusal(
              screenshot do not apply to it."
         ),
         MissingFrame::NoScreenshot => format!(
-            "No screenshot frame for {window}: its latest read had no screenshot and the window \
-             changed size since the last one (or it was never captured). Call {read} with the \
-             default screenshot and take x,y from that image."
+            "No screenshot frame for {window}: pixel x,y actions need a capture in this \
+             session first, and the reads so far were tree-only (or the window changed size \
+             since the last capture). Call {read} once with the default screenshot, or with \
+             include_accessibility_tree:false for a capture-only read, and take x,y from that image."
         ),
         MissingFrame::OtherSession => format!(
             "The current screenshot of {window} belongs to another session. Call {read} on \

@@ -69,10 +69,22 @@ pub(crate) fn should_restore_foreground(
     target_pid: u32,
     keep_foreground: bool,
 ) -> bool {
+    // cua-plus divergence from the same-pid skip: the unconditional pre-merge
+    // restore guard turned out to be load-bearing for input delivery. In
+    // contested-foreground sessions (and single-process multi-window apps like
+    // modern Notepad, where the foreground window can be a *different* window
+    // of the target process), skipping the guard lets focus drift and every
+    // subsequent keyboard/scroll/pixel input lands nowhere — the eval suite
+    // regressed 14/0/2 -> 8/6/2 on exactly those rows. The Qt popup problem
+    // this skip solved is real, but the safe default is the historical
+    // always-restore; popup/menu flows opt out explicitly per click with
+    // keep_foreground:true.
     if keep_foreground || prev_fg_addr == 0 || prev_fg_addr == target_hwnd as usize {
         return false;
     }
-    prev_fg_pid != Some(target_pid)
+    let _ = prev_fg_pid;
+    let _ = target_pid;
+    true
 }
 
 // ── click ─────────────────────────────────────────────────────────────────────
@@ -1595,7 +1607,9 @@ mod click_capture_id_schema_tests {
         let capture_id = props.get("capture_id").expect("capture_id field present");
         assert_eq!(capture_id["type"], "string");
         assert_eq!(capture_id["minLength"], 1);
-        let keep_fg = props.get("keep_foreground").expect("keep_foreground present");
+        let keep_fg = props
+            .get("keep_foreground")
+            .expect("keep_foreground present");
         assert_eq!(keep_fg["type"], "boolean");
     }
 
@@ -1603,8 +1617,16 @@ mod click_capture_id_schema_tests {
     fn restore_foreground_skips_same_pid_and_keep_foreground() {
         use super::should_restore_foreground;
         assert!(!should_restore_foreground(0, 0x100, None, 42, false));
-        assert!(!should_restore_foreground(0x100, 0x100, Some(42), 42, false));
-        assert!(!should_restore_foreground(0x200, 0x100, Some(42), 42, false));
+        assert!(!should_restore_foreground(
+            0x100,
+            0x100,
+            Some(42),
+            42,
+            false
+        ));
+        // same-pid foreground no longer skips the restore guard: the guard is
+        // load-bearing for focus maintenance (see divergence note above)
+        assert!(should_restore_foreground(0x200, 0x100, Some(42), 42, false));
         assert!(!should_restore_foreground(0x300, 0x100, Some(99), 42, true));
         assert!(should_restore_foreground(0x300, 0x100, Some(99), 42, false));
     }

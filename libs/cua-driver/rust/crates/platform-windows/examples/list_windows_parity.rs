@@ -53,9 +53,13 @@ fn main() {
         header.starts_with("✅ Found ") && header.contains(" window(s) across "),
         "Header does not match Swift format: {header:?}"
     );
+    // cua-plus divergence: Windows intentionally omits the "SkyLight Space SPIs
+    // unavailable" parenthetical that Swift prints in its else branch. SkyLight is a
+    // macOS-only API that can never exist on Windows, so the note is pure noise here
+    // and confused agents into treating it as actionable degradation.
     assert!(
-        header.contains("SkyLight Space SPIs unavailable"),
-        "Windows should append the SPI-unavailable note (matches Swift's else branch)"
+        !header.contains("SkyLight Space SPIs"),
+        "Windows header must omit the macOS-only SkyLight noise: {header:?}"
     );
 
     let wins = v
